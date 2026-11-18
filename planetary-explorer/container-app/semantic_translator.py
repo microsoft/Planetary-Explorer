@@ -7448,7 +7448,17 @@ Location to analyze: {location_name}"""
                     get_contextual_agent, ContextualInput,
                 )
                 _ctx_result = await get_contextual_agent().run(
-                    ContextualInput(question=query, hint=None, history=[])
+                    ContextualInput(question=query, hint=None, history=[]),
+                    # Respect the user's selected model here too -- this
+                    # agent previously always used its own fixed
+                    # self.deployment regardless of what the user picked
+                    # in the dropdown (PR #43 review finding). model_name
+                    # isn't available in this legacy fallback scope, so it
+                    # degrades to the deployment-name heuristic inside
+                    # reasoning_effort_for_deployment(), same as before
+                    # this fix for any other caller that doesn't resolve
+                    # the real ARM model name.
+                    model=self.get_active_model(),
                 )
                 if _ctx_result.success and _ctx_result.answer:
                     return {

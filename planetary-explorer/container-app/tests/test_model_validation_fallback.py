@@ -10,6 +10,14 @@ findings this locks in:
     isDefault=True.
   - when a models list is empty, fall back to the caller-supplied
     hard_default rather than raising.
+
+PR #43 review findings this additionally locks in:
+  - a deployment that's still provisioning (isAvailable=False) must never
+    be returned as a fallback, even if it's marked isDefault -- resolution
+    should skip it and fall through to the next available entry.
+  - this is now also the SINGLE precedence rule used by both /api/query's
+    happy path and its exception-handling path (previously the except
+    branch used a second, divergent rule).
 """
 
 from __future__ import annotations
@@ -47,3 +55,43 @@ def test_resolve_fallback_falls_back_to_first_entry_if_no_default():
 def test_resolve_fallback_hard_default_when_list_empty():
     assert resolve_fallback_model_id([]) == "gpt-4o-mini"
     assert resolve_fallback_model_id([], hard_default="custom-default") == "custom-default"
+
+
+def test_resolve_fallback_never_returns_unavailable_default_entry():
+    # The isDefault entry is still provisioning -- must be skipped in
+    # favor of the next available entry, not returned anyway.
+    models = [
+        {"id": "gpt-4o", "isDefault": False, "isAvailable": True},
+        {"id": "gpt-4o-mini", "isDefault": True, "isAvailable": False},
+        {"id": "gpt-5", "isDefault": False, "isAvailable": True},
+    ]
+    result = resolve_fallback_model_id(models)
+    assert result != "gpt-4o-mini"
+    assert result == "gpt-4o"  # first available entry
+
+
+def test_resolve_fallback_never_returns_unavailable_first_entry():
+    models = [
+        {"id": "provisioning-model", "isDefault": False, "isAvailable": False},
+        {"id": "ready-model", "isDefault": False, "isAvailable": True},
+    ]
+    assert resolve_fallback_model_id(models) == "ready-model"
+
+
+def test_resolve_fallback_hard_default_when_all_entries_unavailable():
+    models = [
+        {"id": "a", "isDefault": True, "isAvailable": False},
+        {"id": "b", "isDefault": False, "isAvailable": False},
+    ]
+    assert resolve_fallback_model_id(models) == "gpt-4o-mini"
+    assert resolve_fallback_model_id(models, hard_default="x") == "x"
+
+
+def test_resolve_fallback_treats_missing_isavailable_as_available():
+    # Entries that don't set isAvailable at all (e.g. hand-built test
+    # fixtures, or any future caller that omits the field) default to
+    # available -- matches _FALLBACK_MODELS' existing shape where not
+    # every entry explicitly sets isAvailable.
+    models = [{"id": "no-flag-set", "isDefault": True}]
+    assert resolve_fallback_model_id(models) == "no-flag-set"
+

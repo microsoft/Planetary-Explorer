@@ -45,6 +45,16 @@ class AnalystSession:
     # upstream by ``_apply_stac_mode_override``. Surfaced to the chat UI
     # as a source chip; not used for routing inside Layer 2.
     stac_mode: str = "public"
+    # The user-selected deployment id and its real ARM-reported model
+    # name (both resolved once in /api/query -- see
+    # model_family.validate_and_resolve_model()), mirrored here so tools
+    # that delegate to a SEPARATE agent (e.g. general_earth_qa ->
+    # ContextualAgent) can pass the user's actual model selection through
+    # instead of silently falling back to that agent's own hardcoded
+    # default (PR #43 review finding: this nested path was missed when
+    # model/model_name threading was added to the 4 top-level call sites).
+    model: Optional[str] = None
+    model_name: Optional[str] = None
     # Tool-call evidence chain (populated as tools run)
     evidence: List[Dict[str, Any]] = field(default_factory=list)
 

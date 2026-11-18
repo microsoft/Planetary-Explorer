@@ -451,7 +451,15 @@ class AnalyzeAgent(Executor):  # type: ignore[misc]
         # and always used AZURE_OPENAI_DEPLOYMENT_NAME, unlike the
         # semantic_translator path which does respect it via set_model().
         _selected_model = body.get("model") if isinstance(body, dict) else None
-        response = await get_analyst_agent().run(request, model=_selected_model)
+        # Real ARM-reported model name, resolved once in /api/query and
+        # threaded through here alongside the deployment id -- lets
+        # AnalystAgent pick reasoning_effort from the real model rather
+        # than guessing from the deployment name (PR #43 review finding;
+        # see model_family.reasoning_effort_for_deployment()).
+        _selected_model_name = body.get("model_name") if isinstance(body, dict) else None
+        response = await get_analyst_agent().run(
+            request, model=_selected_model, model_name=_selected_model_name
+        )
 
         # The AnalystAgent surfaces clarifications via a "clarify" key in
         # ``structured`` (set by the ask_user_to_clarify tool). Mirror the

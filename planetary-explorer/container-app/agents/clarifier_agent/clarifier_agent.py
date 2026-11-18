@@ -178,7 +178,10 @@ class ClarifierAgent:
     # Public entry point
     # ------------------------------------------------------------------
     async def decide(
-        self, payload: ClarifierInput, model: Optional[str] = None
+        self,
+        payload: ClarifierInput,
+        model: Optional[str] = None,
+        model_name: Optional[str] = None,
     ) -> ClarifierDecision:
         """
         Run the clarifier prompt and return a ClarifierDecision.
@@ -192,6 +195,10 @@ class ClarifierAgent:
                 the fix already applied to AnalystAgent.run(model=...) --
                 without it, the greeting/identity short-circuit silently
                 ignored the user's model selection.
+            model_name: Optional real ARM-reported model name for
+                ``model``, used only to resolve reasoning_effort correctly
+                when the deployment name alone doesn't reveal the real
+                model family (PR #43 review finding).
 
         Falls back to a deterministic passthrough on any error so the
         request keeps working even if the LLM is unreachable.
@@ -223,8 +230,10 @@ class ClarifierAgent:
             # and reject "minimal" with an HTTP 400 (PR #31 review finding).
             # Shared helper (PR #41 review: "a single reasoning_kwargs(model)
             # helper would stop it drifting") -- see model_family.py.
-            from model_family import reasoning_effort_for_model
-            _effort = reasoning_effort_for_model(_deployment)
+            # Prefers the real ARM model name over the deployment id when
+            # available (PR #43 review finding).
+            from model_family import reasoning_effort_for_deployment
+            _effort = reasoning_effort_for_deployment(_deployment, model_name)
             _sampling_kwargs = {"reasoning_effort": _effort} if _effort else {"temperature": 0.0}
             response = await client.chat.completions.create(
                 model=_deployment,

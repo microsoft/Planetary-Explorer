@@ -130,7 +130,13 @@ async def general_earth_qa(question: str) -> Dict[str, Any]:
     try:
         analyzer = LLMOnlyAnalyzer()
         req = _build_request(question_override=question)
-        result = await analyzer.analyze(req)
+        s = get_session()
+        # Pass the user's actual model selection through to the nested
+        # ContextualAgent call this analyzer delegates to, instead of
+        # letting it silently fall back to its own hardcoded default
+        # (PR #43 review finding -- this was the one call site missed
+        # when model/model_name threading was added everywhere else).
+        result = await analyzer.analyze(req, model=s.model, model_name=s.model_name)
         out = _result_to_dict(result)
         _record_evidence("general_earth_qa", out)
         return out

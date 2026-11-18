@@ -58,7 +58,7 @@ def _make_agent(create_delay: float = 0.0):
 
     call_count = {"n": 0}
 
-    async def _fake_create_agent_capped(model, instructions, toolset):
+    async def _fake_create_agent_capped(model, instructions, toolset, model_name=None):
         call_count["n"] += 1
         if create_delay:
             await asyncio.sleep(create_delay)
@@ -127,3 +127,57 @@ def test_sequential_model_switch_does_not_recreate_agent():
 
     assert back_to_first == first  # cache hit, not a fresh creation
     assert call_count["n"] == 2  # only 2 distinct models ever created
+
+
+# ---------------------------------------------------------------------------
+# AnalystAgent.run() graceful-degradation path (PR #41 review finding: agent
+# resolution used to run BEFORE the try: block, so a bad/unavailable
+# deployment raised out of run() as an uncaught 500 instead of degrading to
+# _fallback_answer -- locking that fix in here).
+# ---------------------------------------------------------------------------
+
+
+def test_run_degrades_to_fallback_answer_when_agent_creation_fails():
+    from pipeline.contracts import AnalysisRequest
+
+    agent = AnalystAgent()
+    agent._initialized = True
+    agent._default_model = "gpt-4o"
+    agent._agents_client = _FakeAgentsClient()
+
+    async def _failing_create_agent_capped(model, instructions, toolset, model_name=None):
+        raise RuntimeError("Agent Service rejected this deployment")
+
+    agent._create_agent_capped = _failing_create_agent_capped  # type: ignore[method-assign]
+
+    request = AnalysisRequest(question="what is NDVI?", session_id="test-session")
+
+    async def _run():
+        return await agent.run(request, model="broken-deployment")
+
+    response = asyncio.run(_run())
+
+    # run() must NOT raise -- it degrades to a SynthesizedResponse carrying
+    # the fallback answer, not an uncaught exception.
+    assert response is not None
+    assert "unavailable" in response.answer.lower() or "couldn't complete" in response.answer.lower()
+
+
+def test_run_succeeds_normally_when_agent_creation_works():
+    from pipeline.contracts import AnalysisRequest
+
+    agent, _ = _make_agent()
+
+    async def _fake_invoke_agent_service(request, agent_id):
+        return "a real answer", [], [], None
+
+    agent._invoke_agent_service = _fake_invoke_agent_service  # type: ignore[method-assign]
+
+    request = AnalysisRequest(question="what is NDVI?", session_id="test-session")
+
+    async def _run():
+        return await agent.run(request, model="gpt-5")
+
+    response = asyncio.run(_run())
+
+    assert response.answer == "a real answer"

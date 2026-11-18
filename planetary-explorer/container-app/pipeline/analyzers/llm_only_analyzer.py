@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import logging
 import time
-from typing import ClassVar
+from typing import ClassVar, Optional
 
 from .._aoai import fast_deployment, get_aoai_client
 from ..analyzer_protocol import Analyzer
@@ -42,7 +42,24 @@ class LLMOnlyAnalyzer(Analyzer):
     )
     requires: ClassVar[tuple[str, ...]] = ()
 
-    async def analyze(self, request: AnalysisRequest) -> AnalyzerResult:
+    async def analyze(
+        self,
+        request: AnalysisRequest,
+        model: Optional[str] = None,
+        model_name: Optional[str] = None,
+    ) -> AnalyzerResult:
+        """Args:
+            request: The analysis request.
+            model: Optional user-selected deployment id, threaded through
+                to ContextualAgent.run() so this nested delegation respects
+                the user's actual model selection instead of silently
+                falling back to ContextualAgent's own default (PR #43
+                review finding -- this was the one call site missed when
+                model/model_name threading was added to the 4 top-level
+                call sites).
+            model_name: Optional real ARM-reported model name for
+                ``model``, used only for reasoning_effort resolution.
+        """
         started = time.time()
 
         # Delegate to the designated ContextualAgent (MAF Executor) so the
@@ -66,7 +83,9 @@ class LLMOnlyAnalyzer(Analyzer):
                 question=request.question,
                 hint=request.hint,
                 history=list(request.history or []),
-            )
+            ),
+            model=model,
+            model_name=model_name,
         )
 
         return AnalyzerResult(

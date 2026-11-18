@@ -124,7 +124,7 @@ class AnalystAgent:
             assert last_error is not None
             raise last_error
 
-    async def _do_initialize(self, model: Optional[str] = None) -> None:
+    async def _do_initialize(self) -> None:
         if not _AZURE_AVAILABLE:
             raise RuntimeError("azure.identity not installed")
 
@@ -134,11 +134,14 @@ class AnalystAgent:
         endpoint = os.getenv("AZURE_AI_PROJECT_ENDPOINT") or os.getenv(
             "AZURE_OPENAI_ENDPOINT"
         )
-        # `model` is the user-selected deployment (from the frontend's model
-        # selector, threaded in via AnalyzeAgent.run -> AnalystAgent.run).
-        # Falls back to the env-configured default when no selection was
-        # made, preserving prior behavior for callers that don't pass one.
-        deployment = model or os.getenv("AZURE_OPENAI_DEPLOYMENT_NAME", "gpt-5")
+        # First-boot deployment, used only to create the initial cached
+        # agent before any per-request model is known. Per-request model
+        # selection/caching happens entirely in
+        # _get_or_create_agent_for_model() below -- this method is only
+        # ever called with no arguments by _ensure_initialized(), so a
+        # `model` parameter here was dead code (PR #43 review finding:
+        # removed rather than keeping an argument nothing ever passes).
+        deployment = os.getenv("AZURE_OPENAI_DEPLOYMENT_NAME", "gpt-5")
         if not endpoint:
             raise ValueError(
                 "AZURE_AI_PROJECT_ENDPOINT or AZURE_OPENAI_ENDPOINT must be set"
@@ -163,7 +166,9 @@ class AnalystAgent:
             "AnalystAgent initialized: agent_id=%s model=%s", agent.id, deployment
         )
 
-    async def _get_or_create_agent_for_model(self, model: Optional[str]) -> str:
+    async def _get_or_create_agent_for_model(
+        self, model: Optional[str], model_name: Optional[str] = None
+    ) -> str:
         """Return the Agent Service agent_id for ``model``, creating and
         caching it if needed.
 
@@ -176,6 +181,19 @@ class AnalystAgent:
         initialization. No-op fast path (plain dict read, no lock) when the
         agent for this model is already cached, so the common case (no
         selection made, or same model as last turn) costs nothing.
+
+        Args:
+            model: The deployment id (frontend model selector value).
+                Still the cache key -- a given deployment always maps to
+                one Agent Service agent, regardless of whether its real
+                model name was resolved.
+            model_name: The real ARM-reported model name for ``model``,
+                if the caller resolved one (see /api/query, the single
+                place this is ever looked up). Used only to pick the
+                correct reasoning_effort at agent-creation time -- see
+                model_family.reasoning_effort_for_deployment() (PR #43
+                review finding: deployment name alone is an unreliable
+                proxy for the real model family).
         """
         await self._ensure_initialized()
         resolved_model = model or self._default_model
@@ -197,12 +215,24 @@ class AnalystAgent:
             functions = AsyncFunctionTool(create_analyst_functions())
             toolset = AsyncToolSet()
             toolset.add(functions)
+            # NOTE: this re-registers the auto-function-call handler on the
+            # SHARED AgentsClient every time a new per-model agent is
+            # created, replacing whatever toolset was registered by the
+            # previous call. Harmless today because every agent this class
+            # creates uses the identical toolset (create_analyst_functions()
+            # is deterministic), but would silently drop tools for an
+            # earlier-created agent's in-flight run if that ever changed
+            # (PR #43 review finding -- flagged here, not a functional bug).
             self._agents_client.enable_auto_function_calls(toolset)  # type: ignore[union-attr]
-            agent = await self._create_agent_capped(resolved_model, ANALYST_AGENT_INSTRUCTIONS, toolset)
+            agent = await self._create_agent_capped(
+                resolved_model, ANALYST_AGENT_INSTRUCTIONS, toolset, model_name=model_name
+            )
             self._agents_by_model[resolved_model] = agent.id
             return agent.id
 
-    async def _create_agent_capped(self, model: str, instructions: str, toolset):
+    async def _create_agent_capped(
+        self, model: str, instructions: str, toolset, model_name: Optional[str] = None
+    ):
         """Create an Agent Service agent, capping reasoning effort for
         reasoning-family models when possible.
 
@@ -216,13 +246,18 @@ class AnalystAgent:
         creating the agent without it if the service/SDK rejects the
         extra kwarg. Never raises solely because of this attempt.
 
-        Per-family effort value: gpt-5-family models accept "minimal" (and
-        higher); o-series (o1/o3/o4) models only accept "low"/"medium"/
-        "high" and reject "minimal" with an HTTP 400 -- using the same
-        value for both families was a real bug (PR #31 review finding).
+        Per-family effort value: gpt-5-family REASONING models accept
+        "minimal" (and higher); o-series (o1/o3/o4) models only accept
+        "low"/"medium"/"high" and reject "minimal" with an HTTP 400 --
+        using the same value for both families was a real bug (PR #31
+        review finding). ``model_name``, when available, is the real
+        ARM-reported model name and takes precedence over guessing from
+        the deployment id ``model`` (PR #43 review finding -- a deployment
+        can be named anything regardless of which model backs it; see
+        model_family.reasoning_effort_for_deployment()).
         """
-        from model_family import reasoning_effort_for_model
-        effort = reasoning_effort_for_model(model)
+        from model_family import reasoning_effort_for_deployment
+        effort = reasoning_effort_for_deployment(model, model_name)
         if effort:
             try:
                 return await self._agents_client.create_agent(  # type: ignore[union-attr]
@@ -274,7 +309,9 @@ class AnalystAgent:
     # Main entry
     # ------------------------------------------------------------------
 
-    async def run(self, request, model: Optional[str] = None) -> "SynthesizedResponse":
+    async def run(
+        self, request, model: Optional[str] = None, model_name: Optional[str] = None
+    ) -> "SynthesizedResponse":
         """Run the ReAct loop for a single AnalysisRequest.
 
         Returns a SynthesizedResponse that's drop-in compatible with the
@@ -286,6 +323,10 @@ class AnalystAgent:
                 frontend model selector). Resolved to a cached (or newly
                 created) Agent Service agent for that model -- see
                 ``_get_or_create_agent_for_model``.
+            model_name: Optional real ARM-reported model name for
+                ``model``, resolved once in /api/query and threaded
+                through here. Used only for reasoning_effort selection at
+                agent-creation time (PR #43 review finding).
         """
         from pipeline.contracts import (
             AnalysisPlan,
@@ -322,6 +363,13 @@ class AnalystAgent:
             hint=request.hint,
             use_graphrag=_use_graphrag,
             stac_mode=_stac_mode,
+            # Mirrored into the session so tools that delegate to a
+            # separate agent (e.g. general_earth_qa -> ContextualAgent)
+            # can pass the user's actual model selection through instead
+            # of silently using that agent's own default (PR #43 review
+            # finding).
+            model=model,
+            model_name=model_name,
         )
         set_session(sess)
 
@@ -331,7 +379,7 @@ class AnalystAgent:
             # to _fallback_answer below instead of raising out of run() as
             # an uncaught 500 (PR #41 review finding: this previously ran
             # before the try: block).
-            agent_id = await self._get_or_create_agent_for_model(model)
+            agent_id = await self._get_or_create_agent_for_model(model, model_name)
             answer, tool_calls, evidence, skill_pack_id = await self._invoke_agent_service(request, agent_id)
         except Exception as e:
             logger.exception("[ANALYST] run failed, returning fallback response")

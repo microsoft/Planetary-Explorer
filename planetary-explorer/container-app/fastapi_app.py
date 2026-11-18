@@ -2543,9 +2543,9 @@ _NON_CHAT_MODEL_PREFIXES = ("text-embedding-", "whisper", "dall-e", "tts-")
 # vars) or the management-plane call fails for any reason -- the dropdown
 # should never come back empty just because discovery had a hiccup.
 _FALLBACK_MODELS = [
-    {"id": "gpt-4o-mini", "name": "GPT-4o mini (fast)", "isDefault": True, "isAvailable": True},
-    {"id": "gpt-4o", "name": "GPT-4o", "isAvailable": True},
-    {"id": "gpt-5", "name": "GPT-5 (deep reasoning)", "isAvailable": True},
+    {"id": "gpt-4o-mini", "name": "GPT-4o mini (fast)", "modelName": "gpt-4o-mini", "isDefault": True, "isAvailable": True},
+    {"id": "gpt-4o", "name": "GPT-4o", "modelName": "gpt-4o", "isAvailable": True},
+    {"id": "gpt-5", "name": "GPT-5 (deep reasoning)", "modelName": "gpt-5", "isAvailable": True},
 ]
 
 
@@ -2576,6 +2576,12 @@ def _fallback_models_with_configured_deployment() -> list:
             models.append({
                 "id": configured,
                 "name": configured,
+                # In static-fallback mode there's no ARM response to read a
+                # real model name from -- modelName == id by construction,
+                # which is exactly the "degrade to the deployment-name
+                # heuristic" case reasoning_effort_for_deployment() is
+                # designed around (PR #43 review finding).
+                "modelName": configured,
                 "isDefault": True,
                 "isAvailable": True,
             })
@@ -2675,6 +2681,13 @@ async def _compute_available_models() -> dict:
             models.append({
                 "id": deployment_name,
                 "name": _friendly_model_name(model_name, model_version),
+                # Real ARM-reported model name (e.g. "gpt-5", "gpt-5-chat"),
+                # distinct from the deployment id/display name above. Lets
+                # callers resolve reasoning_effort via the real model
+                # instead of guessing from the deployment name, which can
+                # be named anything (PR #43 review finding -- see
+                # model_family.reasoning_effort_for_deployment()).
+                "modelName": model_name,
                 "isDefault": is_default,
                 "isAvailable": is_available,
             })
@@ -4645,7 +4658,11 @@ async def copilot_vision(request: Request):
         )
         signed_url = planetary_computer.sign_url(preview_url)
 
-        import aiohttp
+        # aiohttp is already imported at module level (see top of file) --
+        # a redundant local import here would shadow it for the rest of
+        # this function's scope. Harmless today since both resolve to the
+        # same module, but fragile if that ever changes (PR #43 review
+        # finding).
         async with aiohttp.ClientSession() as session:
             async with session.get(signed_url, timeout=aiohttp.ClientTimeout(total=45)) as resp:
                 if resp.status != 200:
@@ -4834,6 +4851,15 @@ async def unified_query_processor(request: Request):
         session_id = req_body.get('session_id') or req_body.get('conversation_id')
         pin = req_body.get('pin') or req_body.get('vision_pin')  # Pin {lat, lng} (web-ui sends 'vision_pin')
         selected_model = req_body.get('model', 'gpt-4o-mini')  # Model selection from frontend, default to fast model
+        # The REAL underlying model name (e.g. "gpt-5-chat"), resolved
+        # below from the live /api/models list and threaded downstream
+        # alongside `selected_model` (the deployment id) so every agent
+        # can call model_family.reasoning_effort_for_deployment(deployment,
+        # model_name) instead of guessing from the deployment name, which
+        # can be named anything (PR #43 review finding). /api/query is the
+        # single place this is ever resolved -- no downstream agent
+        # independently looks this up.
+        selected_model_name: Optional[str] = None
 
         # Validate the client-supplied model against the same live-discovery
         # list /api/models returns, instead of passing an unvalidated value
@@ -4842,42 +4868,57 @@ async def unified_query_processor(request: Request):
         # as an opaque Azure error deep in the pipeline instead of being
         # caught here with a safe fallback.
         try:
-            from model_family import resolve_fallback_model_id
+            from model_family import validate_and_resolve_model
             _models_payload = await _compute_available_models()
-            _valid_models = _models_payload.get("models", [])
-            _valid_model_ids = {m["id"] for m in _valid_models}
-            if selected_model not in _valid_model_ids:
-                # Fall back to whichever entry the live list marks as
-                # isDefault (works in both ARM and static-fallback modes,
-                # since both always set exactly one isDefault=True), rather
-                # than a hardcoded id that may not exist in this tenant/mode
-                # (PR #41 review finding). Extracted to model_family.py so
-                # this precedence is independently unit-tested.
-                _fallback_model = resolve_fallback_model_id(_valid_models)
+            _all_models = _models_payload.get("models", [])
+            _before = selected_model
+            # Validate + resolve the real model name in one call -- the
+            # full logic (membership check, isAvailable filtering,
+            # fallback precedence, model-name resolution) lives in
+            # model_family.validate_and_resolve_model() so it's
+            # independently unit-tested without importing this module
+            # (PR #43 review finding: nothing previously tested this
+            # block directly, despite it being the exact logic responsible
+            # for 3 rounds of review findings).
+            selected_model, selected_model_name = validate_and_resolve_model(
+                selected_model, _all_models
+            )
+            if selected_model != _before:
                 logger.warning(
-                    "[BOT] Rejecting unknown model '%s' (not in %s) -- falling back to '%s'",
-                    selected_model, sorted(_valid_model_ids), _fallback_model,
+                    "[BOT] Rejecting unknown/unavailable model '%s' -- falling back to '%s'",
+                    _before, selected_model,
                 )
-                selected_model = _fallback_model
             # Write the validated value back into the shared request body so
             # every downstream consumer reading body.get("model") directly
             # (e.g. pipeline.layer1_agents.AnalyzeAgent) sees the corrected
             # value instead of bypassing this validation (PR #41 review
             # finding -- req_body is the same dict passed into
-            # run_pipeline_v2, so mutating it here is sufficient).
+            # run_pipeline_v2, so mutating it here is sufficient). Also
+            # thread the real model name alongside it the same way.
             req_body['model'] = selected_model
+            req_body['model_name'] = selected_model_name
         except Exception as _model_validate_exc:  # noqa: BLE001
             # Never let validation itself break the request, but ALSO never
             # leave an unvalidated client-supplied model in req_body -- that
             # would silently reopen the exact bypass this fix exists to
             # close (PR #41 second-round review finding: fail-open was
             # failing open with the attacker-controlled value still intact).
-            # Fall back to whatever this environment is actually configured
-            # to run, same precedence _fallback_models_with_configured_deployment()
-            # uses: a configured custom deployment name, else the static
-            # default.
-            selected_model = os.getenv("AZURE_OPENAI_DEPLOYMENT_NAME") or "gpt-4o-mini"
+            # Use the SAME precedence rule as the happy path above (PR #43
+            # review finding: this branch previously used a second,
+            # divergent rule) against the static fallback list, which is
+            # the only thing we can trust without a working
+            # _compute_available_models() call. Passing the (now known
+            # invalid, since validation itself failed) selected_model
+            # through validate_and_resolve_model() is harmless -- it just
+            # won't be found in the static list and falls back the same
+            # way any other invalid model would.
+            from model_family import validate_and_resolve_model
+            _static_models = _fallback_models_with_configured_deployment()
+            selected_model, selected_model_name = validate_and_resolve_model(
+                selected_model, _static_models
+            )
             req_body['model'] = selected_model
+            req_body['model_name'] = selected_model_name
             logger.warning(
                 "[BOT] Model validation failed (%s) -- forcing fallback to '%s'",
                 _model_validate_exc, selected_model,
@@ -4961,6 +5002,7 @@ async def unified_query_processor(request: Request):
                             prior_target_route=None,
                         ),
                         model=selected_model,
+                        model_name=selected_model_name,
                     )
                     if _decision_top.user_response:
                         _llm_text = _decision_top.user_response
@@ -5930,6 +5972,7 @@ async def unified_query_processor(request: Request):
                                         prior_target_route=router_action.get("target_route"),
                                     ),
                                     model=selected_model,
+                                    model_name=selected_model_name,
                                 )
                                 if _decision.user_response:
                                     _llm_reply = _decision.user_response

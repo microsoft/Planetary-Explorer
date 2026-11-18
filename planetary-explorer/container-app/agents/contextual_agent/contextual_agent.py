@@ -89,8 +89,30 @@ class ContextualAgent:
         )
         return self._client
 
-    async def run(self, payload: ContextualInput) -> ContextualResult:
+    async def run(
+        self,
+        payload: ContextualInput,
+        model: Optional[str] = None,
+        model_name: Optional[str] = None,
+    ) -> ContextualResult:
+        """Args:
+            payload: The contextual question input.
+            model: Optional per-call deployment-id override (the
+                frontend's model selector). Falls back to
+                ``self.deployment`` (the env-configured default) when not
+                given, preserving prior behavior for callers that don't
+                pass one. Previously this agent ALWAYS used
+                ``self.deployment`` regardless of the user's selection,
+                unlike ClarifierAgent/AnalystAgent which both already
+                respected per-call model overrides (PR #43 review
+                finding).
+            model_name: Optional real ARM-reported model name for
+                ``model``/``self.deployment``, used only to resolve
+                reasoning_effort correctly when the deployment name alone
+                doesn't reveal the real model family.
+        """
         started = time.time()
+        _resolved_deployment = model or self.deployment
         system_prompt = _SYSTEM_PROMPT
         if payload.hint:
             system_prompt = f"{_SYSTEM_PROMPT}\n\nROUTER_HINT: {payload.hint[:200]}"
@@ -120,11 +142,13 @@ class ContextualAgent:
             # and reject "minimal" with an HTTP 400 (PR #31 review finding).
             # Shared helper (PR #41 review: "a single reasoning_kwargs(model)
             # helper would stop it drifting") -- see model_family.py.
-            from model_family import reasoning_effort_for_model
-            effort = reasoning_effort_for_model(self.deployment)
+            # Prefers the real ARM model name over the deployment id when
+            # available (PR #43 review finding).
+            from model_family import reasoning_effort_for_deployment
+            effort = reasoning_effort_for_deployment(_resolved_deployment, model_name)
             extra: dict = {"reasoning_effort": effort} if effort else {"temperature": 0.3}
             resp = await client.chat.completions.create(
-                model=self.deployment,
+                model=_resolved_deployment,
                 messages=messages,
                 **extra,
             )
