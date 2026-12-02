@@ -1,16 +1,17 @@
 """Unit tests for model_family.reasoning_effort_for_model /
-reasoning_effort_for_deployment -- the per-model-family mapping used by
-AnalystAgent, ContextualAgent, ClarifierAgent, and
-semantic_translator.tile_selector_agent to decide between
-``reasoning_effort`` and ``temperature`` kwargs.
+reasoning_effort_for_deployment -- the per-model-family mapping that
+will be used by AnalystAgent, ContextualAgent, ClarifierAgent, and
+semantic_translator.tile_selector_agent (in a follow-up PR) to decide
+between ``reasoning_effort`` and ``temperature`` kwargs.
 
-gpt-5-family REASONING models accept "minimal" (and higher); o-series
-(o1/o3/o4) models only accept "low"/"medium"/"high" and reject "minimal"
-with an HTTP 400 -- using the same value for both families is a real bug.
+Only the base gpt-5-family reasoning models (gpt-5, gpt-5-mini,
+gpt-5-nano) accept "minimal" (and higher); o-series (o1/o3/o4) models
+only accept "low"/"medium"/"high" and reject "minimal" with an HTTP 400
+-- using the same value for both families is a real bug.
 
-"gpt-5-chat" (and other "*-chat" variants) is a distinct NON-reasoning
-model per Microsoft Learn docs and must NOT receive reasoning_effort,
-despite matching a naive "gpt-5" prefix check.
+"gpt-5-chat" (and its "-latest"/dated-snapshot variants) is a distinct
+NON-reasoning model per Microsoft Learn docs and must NOT receive
+reasoning_effort, despite matching a naive "gpt-5" prefix check.
 """
 
 from __future__ import annotations
@@ -28,7 +29,8 @@ from model_family import (
     "model,expected",
     [
         ("gpt-5", "minimal"),
-        ("gpt-5.5", "minimal"),
+        ("gpt-5-mini", "minimal"),
+        ("gpt-5-nano", "minimal"),
         ("GPT-5", "minimal"),  # case-insensitive
         ("o1", "low"),
         ("o3", "low"),
@@ -49,6 +51,10 @@ def test_reasoning_effort_for_reasoning_family_models(model, expected):
         "gpt-4o-mini",
         "gpt-4.1",
         "gpt-4.1-mini",
+        # Unverified -- NOT in the confirmed-reasoning allowlist, so must
+        # NOT be assumed to accept reasoning_effort just because it
+        # starts with "gpt-5".
+        "gpt-5.5",
         "",
         None,
     ],
@@ -61,9 +67,9 @@ def test_reasoning_effort_none_for_non_reasoning_models(model):
     "model",
     [
         "gpt-5-chat",
-        "gpt-5.5-chat",
         "GPT-5-CHAT",  # case-insensitive
         "gpt-5-chat-latest",
+        "gpt-5-chat-2025-08-07",  # dated snapshot
     ],
 )
 def test_reasoning_effort_none_for_non_reasoning_chat_variants(model):
@@ -71,6 +77,26 @@ def test_reasoning_effort_none_for_non_reasoning_chat_variants(model):
     # gpt-5-chat and its variants do not list "Reasoning" as a capability
     # and reject reasoning_effort, unlike gpt-5/gpt-5-mini/gpt-5-nano.
     assert reasoning_effort_for_model(model) is None
+
+
+@pytest.mark.parametrize(
+    "model,expected",
+    [
+        # "-chat-prod" is NOT a recognized "-chat" variant suffix (only
+        # bare "-chat", "-chat-latest", or a dated "-chat-YYYY-MM-DD"
+        # snapshot are) -- falls through to the gpt-5 reasoning-model
+        # check, but "gpt-5-chat-prod" isn't an exact base-name match
+        # either, so it resolves to None via the allowlist, not via the
+        # chat-variant exclusion. Included to pin the regex boundary.
+        ("gpt-5-chat-prod", None),
+        # "o3-chat-demo" is an o-series name, not a gpt-5 name -- the
+        # chat-variant exclusion only applies to the gpt-5 check, so this
+        # still correctly resolves via the o-series prefix match.
+        ("o3-chat-demo", "low"),
+    ],
+)
+def test_chat_variant_regex_boundary_cases(model, expected):
+    assert reasoning_effort_for_model(model) == expected
 
 
 def test_is_reasoning_family_matches_reasoning_effort_result():
