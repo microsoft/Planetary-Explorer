@@ -2575,6 +2575,59 @@ async def get_config():
         },
     }
 
+
+_arm_credential_cache: Optional[Any] = None
+_arm_credential_init_attempted = False
+
+
+def _get_arm_credential() -> Optional[Any]:
+    """Lazily create and cache a single ``DefaultAzureCredential`` for
+    ARM-based model discovery.
+
+    Constructing ``DefaultAzureCredential()`` probes several auth
+    sources in sequence and isn't free -- creating a fresh one on every
+    ``/api/models`` request would redo that probing on every call.
+    Cached at module scope instead, mirroring the one-time credential
+    setup already done in ``startup_event()`` for the Azure OpenAI
+    client. Only attempted once (even on failure) -- a credential that
+    failed to initialize once (e.g. no managed identity available in
+    this environment) isn't going to succeed on a retry within the same
+    process, so there's no point re-attempting construction on every
+    request.
+    """
+    global _arm_credential_cache, _arm_credential_init_attempted
+    if _arm_credential_init_attempted:
+        return _arm_credential_cache
+    _arm_credential_init_attempted = True
+
+    if os.getenv("USE_MANAGED_IDENTITY", "false").lower() != "true":
+        return None
+    try:
+        from azure.identity import DefaultAzureCredential
+        _arm_credential_cache = DefaultAzureCredential()
+    except Exception as exc:
+        logger.warning("[MODEL-DISCOVERY] failed to create ARM credential: %s", exc)
+        _arm_credential_cache = None
+    return _arm_credential_cache
+
+
+@app.get("/api/models")
+async def get_models_endpoint():
+    """List available Azure OpenAI model deployments for the frontend
+    model selector.
+
+    Attempts live ARM discovery (deployment id + real underlying model
+    name + availability) when managed identity and the required
+    AZURE_SUBSCRIPTION_ID/AZURE_RESOURCE_GROUP/AZURE_OPENAI_ACCOUNT_NAME
+    env vars are configured; degrades to a static list derived from
+    AZURE_OPENAI_DEPLOYMENT_NAME/AZURE_OPENAI_FAST_DEPLOYMENT otherwise.
+    Never raises -- see model_discovery.get_models().
+    """
+    from model_discovery import get_models
+    models = await get_models(_get_arm_credential())
+    return {"models": models}
+
+
 @app.get("/api/admin/stac-probe")
 async def stac_probe(
     collection: Optional[str] = None,
