@@ -1,5 +1,6 @@
 """Shared helper for mapping a model/deployment name to the correct
-``reasoning_effort`` (or ``temperature``) kwargs, and for validating a
+``reasoning_effort`` kwarg, for identifying reasoning-family models (so
+callers know NOT to send ``temperature`` to them), and for validating a
 client-supplied model id against a live models list.
 
 This module is self-contained and not yet wired into any caller --
@@ -11,24 +12,42 @@ it independently unit-testable without needing to mock any Azure client
 or import fastapi_app (which has heavy module-level Azure client
 initialization side effects).
 
-Per-family effort value: the base gpt-5-family REASONING models (gpt-5,
-gpt-5-mini, gpt-5-nano) accept "minimal" (and higher); o-series
-(o1/o3/o4) models only accept "low"/"medium"/"high" and reject "minimal"
-with an HTTP 400 -- sending the same value to both families is a real
-bug. Only these exact base names are treated as "minimal"-eligible --
-NOT every name that happens to start with "gpt-5" (see below).
+Two separate questions, two separate functions -- do not conflate them:
 
-IMPORTANT: "gpt-5-chat" (and dated/latest variants, e.g.
-"gpt-5-chat-latest", "gpt-5-chat-2025-08-07") is a distinct,
-non-reasoning model -- per Microsoft Learn
-(learn.microsoft.com/azure/foundry/foundry-models/concepts/models-sold-directly-by-azure),
-it does NOT list "Reasoning" as a capability and rejects
-``reasoning_effort``, unlike "gpt-5"/"gpt-5-mini"/"gpt-5-nano" which are
-reasoning models. A naive ``startswith("gpt-5")`` prefix match would
-incorrectly classify "gpt-5-chat" as a reasoning model -- excluded
-explicitly below via an exact allowlist, not a prefix match, since other
-not-yet-released or hypothetical "gpt-5.x" names are unverified and
-should not be assumed to behave like the base models.
+1. "Is this a reasoning model at all?" -- ``is_reasoning_family()``. This
+   must be broad: per Microsoft Learn
+   (learn.microsoft.com/azure/foundry/foundry-models/concepts/models-sold-directly-by-azure),
+   the entire gpt-5.x family (gpt-5, gpt-5-mini, gpt-5-nano, gpt-5-pro,
+   gpt-5-codex, gpt-5.1, gpt-5.1-codex, gpt-5.2, gpt-5.2-codex, gpt-5.3-
+   codex, gpt-5.4(-mini/-nano/-pro), gpt-5.5, gpt-5.6-*, and GPT-6
+   variants) lists "Reasoning" as a capability -- EXCEPT the "*-chat"
+   variants (gpt-5-chat, gpt-5.1-chat, gpt-5.2-chat, gpt-5.3-chat, and
+   their dated/"-latest" snapshots), which are explicitly historical,
+   non-reasoning models. An exact allowlist here is actively wrong -- it
+   silently misclassifies every newer/variant reasoning model (gpt-5.1,
+   gpt-5-pro, gpt-5-codex, etc.) as non-reasoning. Per Microsoft Learn's
+   "Azure OpenAI reasoning models" doc, reasoning models (other than
+   GPT-6 Astra) reject ``temperature``/``top_p``/etc. outright -- so
+   misclassifying a reasoning model as non-reasoning doesn't just pick
+   the wrong value, it sends a parameter the model rejects entirely.
+
+2. "What ``reasoning_effort`` string is verified-safe to send?" --
+   ``reasoning_effort_for_model()``. This is intentionally narrow (an
+   allowlist, not a prefix match): Learn confirms "minimal" works for
+   the base gpt-5/gpt-5-mini/gpt-5-nano models, but newer variants
+   (gpt-5.1, gpt-5-pro, etc.) have NOT been individually verified here
+   to accept the same value (gpt-5.1 in particular defaults
+   ``reasoning_effort`` to "none", per Learn). Returning ``None`` from
+   this function does NOT mean "not a reasoning model, safe to use
+   temperature" -- callers MUST check ``is_reasoning_family()``
+   separately before ever falling back to ``temperature``, and should
+   omit BOTH kwargs for a reasoning-family model this function doesn't
+   have a verified effort value for, rather than guessing either one.
+
+o-series (o1/o3/o4) models only accept "low"/"medium"/"high" for
+reasoning_effort and reject "minimal" with an HTTP 400 -- sending the
+same value to both the gpt-5 and o-series families was the original bug
+this module exists to prevent.
 
 Deployment name vs. real model name: a deployment can be named anything
 (e.g. "analyst", "chat-prod") regardless of which underlying model backs
@@ -44,17 +63,25 @@ from __future__ import annotations
 import re
 from typing import Any, Dict, List, Optional
 
-# Only these exact base gpt-5-family model names are confirmed reasoning
-# models that accept reasoning_effort="minimal". Deliberately an
-# allowlist of verified names, not a "gpt-5"-prefix match -- other
-# "gpt-5.x" names are unverified and must not be assumed to behave the
-# same way (and "gpt-5-chat" variants are confirmed NOT to, see below).
-_GPT5_REASONING_MODELS = {"gpt-5", "gpt-5-mini", "gpt-5-nano"}
+# Only these exact base gpt-5-family model names are confirmed (via
+# Microsoft Learn) to accept reasoning_effort="minimal". Deliberately an
+# allowlist of verified names, not a general "gpt-5"-prefix match --
+# other gpt-5.x variants (gpt-5.1, gpt-5-pro, gpt-5-codex, etc.) are
+# real reasoning models too (see is_reasoning_family below) but their
+# accepted reasoning_effort values haven't been individually verified
+# here, so this function intentionally returns None for them rather than
+# guessing "minimal" is safe.
+_GPT5_VERIFIED_MINIMAL_MODELS = {"gpt-5", "gpt-5-mini", "gpt-5-nano"}
 
-# Matches "gpt-5-chat", "gpt-5-chat-latest", and dated snapshots like
-# "gpt-5-chat-2025-08-07", but NOT "gpt-5-chat-prod" or "o3-chat-demo" --
-# anchored to the end of the string, with only "-latest" or a
-# "-YYYY-MM-DD" date suffix allowed after "-chat".
+# Matches "<anything>-chat", "<anything>-chat-latest", and dated
+# snapshots like "<anything>-chat-2025-08-07" -- covers gpt-5-chat,
+# gpt-5.1-chat, gpt-5.2-chat, gpt-5.3-chat, and their "-latest"/dated
+# variants (all confirmed via Microsoft Learn as historical/retired,
+# non-reasoning models), anchored to the end of the string so it does
+# NOT match e.g. "gpt-5-chat-prod". Only ever consulted from within the
+# gpt-5-prefix branch below -- an o-series name like "o3-chat" (if it
+# existed) would never reach this check, avoiding any ambiguity about
+# whether the exclusion is meant to apply there too.
 _NON_REASONING_CHAT_VARIANT_RE = re.compile(r"-chat(-latest|-\d{4}-\d{2}-\d{2})?$")
 
 
@@ -62,21 +89,49 @@ def _is_non_reasoning_chat_variant(name_lc: str) -> bool:
     return bool(_NON_REASONING_CHAT_VARIANT_RE.search(name_lc))
 
 
+def is_reasoning_family(model: Optional[str]) -> bool:
+    """True if ``model`` is any gpt-5.x-family reasoning model (gpt-5,
+    gpt-5-mini, gpt-5-nano, gpt-5-pro, gpt-5-codex, gpt-5.1, gpt-5.2,
+    gpt-5.4, gpt-5.5, gpt-5.6-*, GPT-6 variants, etc. -- broad prefix
+    match, EXCLUDING the "*-chat" variants which are confirmed
+    non-reasoning) or an o-series model (o1*/o3*/o4*).
+
+    Callers MUST use this -- not ``reasoning_effort_for_model() is not
+    None`` -- to decide whether sending ``temperature`` is safe. Per
+    Microsoft Learn, reasoning models (other than GPT-6 Astra) reject
+    ``temperature`` outright, regardless of whether this module has a
+    verified ``reasoning_effort`` value for the specific variant.
+    """
+    model_lc = (model or "").lower()
+    if not model_lc:
+        return False
+    if model_lc.startswith("gpt-5") or model_lc.startswith("gpt-6"):
+        return not _is_non_reasoning_chat_variant(model_lc)
+    return model_lc.startswith(("o1", "o3", "o4"))
+
+
 def reasoning_effort_for_model(model: Optional[str]) -> Optional[str]:
-    """Return the ``reasoning_effort`` value for ``model`` (a deployment
-    name OR a real model name -- this function has no way to distinguish
-    the two, which is exactly why it's a heuristic, not the preferred
-    entry point), or ``None`` if the model family doesn't support/need the
-    parameter (callers should use ``temperature`` instead in that case).
+    """Return a verified-safe ``reasoning_effort`` value for ``model``
+    (a deployment name OR a real model name -- this function has no way
+    to distinguish the two, which is exactly why it's a heuristic, not
+    the preferred entry point), or ``None`` if either (a) the model isn't
+    a reasoning model at all, or (b) it IS a reasoning model but this
+    module doesn't have an individually-verified effort value for it.
+
+    These two ``None`` cases are NOT the same thing -- see the module
+    docstring. Callers must check ``is_reasoning_family()`` separately
+    before deciding whether ``temperature`` is safe to send instead.
 
     Prefer ``reasoning_effort_for_deployment()`` when a real ARM-reported
     model name is available.
     """
     model_lc = (model or "").lower()
-    if _is_non_reasoning_chat_variant(model_lc):
+    if model_lc.startswith("gpt-5"):
+        if _is_non_reasoning_chat_variant(model_lc):
+            return None
+        if model_lc in _GPT5_VERIFIED_MINIMAL_MODELS:
+            return "minimal"
         return None
-    if model_lc in _GPT5_REASONING_MODELS:
-        return "minimal"
     if model_lc.startswith(("o1", "o3", "o4")):
         return "low"
     return None
@@ -90,8 +145,8 @@ def reasoning_effort_for_deployment(
     deployment-name heuristic otherwise.
 
     Args:
-        deployment_id: The Azure OpenAI deployment name (what the frontend
-            model selector sends, and what's used for routing/caching).
+        deployment_id: The Azure OpenAI deployment name (what a model
+            selector would send, and what's used for routing/caching).
         model_name: The real underlying model name from ARM (e.g.
             ``properties.model.name``), if resolved by the caller. When
             ``None`` or empty (static-fallback mode, or the caller
@@ -100,15 +155,6 @@ def reasoning_effort_for_deployment(
             "gpt-5" still gets capped correctly even with no ARM access.
     """
     return reasoning_effort_for_model(model_name or deployment_id)
-
-
-def is_reasoning_family(model: Optional[str]) -> bool:
-    """True if ``model`` is a reasoning-family model (the base gpt-5/
-    gpt-5-mini/gpt-5-nano names, or o1*/o3*/o4*, excluding non-reasoning
-    "-chat" variants) that accepts ``reasoning_effort`` instead of
-    ``temperature``.
-    """
-    return reasoning_effort_for_model(model) is not None
 
 
 def resolve_fallback_model_id(

@@ -1,17 +1,28 @@
-"""Unit tests for model_family.reasoning_effort_for_model /
-reasoning_effort_for_deployment -- the per-model-family mapping that
-will be used by AnalystAgent, ContextualAgent, ClarifierAgent, and
-semantic_translator.tile_selector_agent (in a follow-up PR) to decide
-between ``reasoning_effort`` and ``temperature`` kwargs.
+"""Unit tests for model_family.is_reasoning_family /
+reasoning_effort_for_model / reasoning_effort_for_deployment -- the
+per-model-family mapping that will be used by AnalystAgent,
+ContextualAgent, ClarifierAgent, and semantic_translator.tile_selector_
+agent (in a follow-up PR) to decide between ``reasoning_effort`` and
+``temperature`` kwargs.
 
-Only the base gpt-5-family reasoning models (gpt-5, gpt-5-mini,
-gpt-5-nano) accept "minimal" (and higher); o-series (o1/o3/o4) models
-only accept "low"/"medium"/"high" and reject "minimal" with an HTTP 400
--- using the same value for both families is a real bug.
-
-"gpt-5-chat" (and its "-latest"/dated-snapshot variants) is a distinct
-NON-reasoning model per Microsoft Learn docs and must NOT receive
-reasoning_effort, despite matching a naive "gpt-5" prefix check.
+Two separate questions:
+  - is_reasoning_family(model): broad, prefix-based. The entire gpt-5.x
+    family (gpt-5, gpt-5-mini, gpt-5-nano, gpt-5-pro, gpt-5-codex,
+    gpt-5.1, gpt-5.2, gpt-5.4, gpt-5.5, gpt-5.6-*, GPT-6 variants, etc.)
+    is confirmed "Reasoning" per Microsoft Learn, EXCEPT the "*-chat"
+    variants (gpt-5-chat, gpt-5.1-chat, gpt-5.2-chat, gpt-5.3-chat),
+    which are confirmed historical/non-reasoning. o-series (o1/o3/o4) is
+    always reasoning. Reasoning models (other than GPT-6 Astra) reject
+    `temperature` outright per Learn, so this function must not
+    under-report reasoning models -- an exact allowlist here is wrong.
+  - reasoning_effort_for_model(model): narrow, allowlist-based. Only
+    returns a specific effort value ("minimal") for the base
+    gpt-5/gpt-5-mini/gpt-5-nano names that Learn confirms accept it; o1/
+    o3/o4 accept "low" (using "minimal" for o-series causes an HTTP
+    400). Returns None for every other reasoning-family model (gpt-5.1,
+    gpt-5-pro, etc.) -- that None does NOT mean "use temperature", it
+    means "this module has no individually-verified effort value for
+    this model"; callers must check is_reasoning_family() separately.
 """
 
 from __future__ import annotations
@@ -40,7 +51,7 @@ from model_family import (
         ("O1-PREVIEW", "low"),  # case-insensitive
     ],
 )
-def test_reasoning_effort_for_reasoning_family_models(model, expected):
+def test_reasoning_effort_for_verified_reasoning_models(model, expected):
     assert reasoning_effort_for_model(model) == expected
 
 
@@ -51,10 +62,6 @@ def test_reasoning_effort_for_reasoning_family_models(model, expected):
         "gpt-4o-mini",
         "gpt-4.1",
         "gpt-4.1-mini",
-        # Unverified -- NOT in the confirmed-reasoning allowlist, so must
-        # NOT be assumed to accept reasoning_effort just because it
-        # starts with "gpt-5".
-        "gpt-5.5",
         "",
         None,
     ],
@@ -66,45 +73,115 @@ def test_reasoning_effort_none_for_non_reasoning_models(model):
 @pytest.mark.parametrize(
     "model",
     [
-        "gpt-5-chat",
-        "GPT-5-CHAT",  # case-insensitive
-        "gpt-5-chat-latest",
-        "gpt-5-chat-2025-08-07",  # dated snapshot
+        # Real reasoning models per Microsoft Learn (gpt-5.1, gpt-5-pro,
+        # gpt-5-codex, etc.) -- reasoning_effort_for_model() correctly
+        # returns None for these (no individually-verified effort value),
+        # but they are NOT "non-reasoning" -- see
+        # test_is_reasoning_family_is_broad_for_gpt5_variants below.
+        # Asserting None here only pins reasoning_effort_for_model()'s
+        # narrow allowlist behavior, not a claim about reasoning status.
+        "gpt-5.1",
+        "gpt-5.2",
+        "gpt-5-pro",
+        "gpt-5-codex",
+        "gpt-5.1-codex",
     ],
 )
-def test_reasoning_effort_none_for_non_reasoning_chat_variants(model):
-    # Confirmed via Microsoft Learn docs (models-sold-directly-by-azure):
-    # gpt-5-chat and its variants do not list "Reasoning" as a capability
-    # and reject reasoning_effort, unlike gpt-5/gpt-5-mini/gpt-5-nano.
+def test_reasoning_effort_none_for_unverified_gpt5_variants(model):
     assert reasoning_effort_for_model(model) is None
 
 
 @pytest.mark.parametrize(
-    "model,expected",
+    "model",
     [
-        # "-chat-prod" is NOT a recognized "-chat" variant suffix (only
-        # bare "-chat", "-chat-latest", or a dated "-chat-YYYY-MM-DD"
-        # snapshot are) -- falls through to the gpt-5 reasoning-model
-        # check, but "gpt-5-chat-prod" isn't an exact base-name match
-        # either, so it resolves to None via the allowlist, not via the
-        # chat-variant exclusion. Included to pin the regex boundary.
-        ("gpt-5-chat-prod", None),
-        # "o3-chat-demo" is an o-series name, not a gpt-5 name -- the
-        # chat-variant exclusion only applies to the gpt-5 check, so this
-        # still correctly resolves via the o-series prefix match.
-        ("o3-chat-demo", "low"),
+        "gpt-5-chat",
+        "GPT-5-CHAT",  # case-insensitive
+        "gpt-5-chat-latest",
+        "gpt-5-chat-2025-08-07",  # dated snapshot
+        "gpt-5.1-chat",
+        "gpt-5.2-chat",
+        "gpt-5.3-chat",
     ],
 )
-def test_chat_variant_regex_boundary_cases(model, expected):
-    assert reasoning_effort_for_model(model) == expected
+def test_reasoning_effort_none_for_non_reasoning_chat_variants(model):
+    # Confirmed via Microsoft Learn docs (models-sold-directly-by-azure):
+    # these *-chat variants are historical/retired and do not list
+    # "Reasoning" as a capability.
+    assert reasoning_effort_for_model(model) is None
 
 
-def test_is_reasoning_family_matches_reasoning_effort_result():
-    assert is_reasoning_family("gpt-5") is True
-    assert is_reasoning_family("o3") is True
-    assert is_reasoning_family("gpt-4o-mini") is False
-    assert is_reasoning_family("gpt-5-chat") is False
-    assert is_reasoning_family(None) is False
+def test_chat_variant_regex_does_not_match_unrelated_suffix():
+    # "-chat-prod" is NOT a recognized "-chat" variant suffix (only bare
+    # "-chat", "-chat-latest", or a dated "-chat-YYYY-MM-DD" snapshot
+    # are). Pins the regex boundary -- this name isn't in the verified
+    # allowlist either way, so reasoning_effort_for_model() still
+    # returns None, but via the allowlist miss, not the chat exclusion.
+    assert reasoning_effort_for_model("gpt-5-chat-prod") is None
+
+
+def test_chat_variant_exclusion_is_scoped_to_gpt5_branch_only():
+    # The chat-variant regex is only ever consulted inside the gpt-5
+    # prefix branch of reasoning_effort_for_model/is_reasoning_family --
+    # an o-series name is never passed through it, so a hypothetical
+    # "o3-chat" is unaffected and still resolves via the o-series check.
+    assert reasoning_effort_for_model("o3-chat-demo") == "low"
+    assert is_reasoning_family("o3-chat-demo") is True
+
+
+# ---------------------------------------------------------------------------
+# is_reasoning_family -- broad, prefix-based; decoupled from
+# reasoning_effort_for_model (which is intentionally narrow -- see
+# module docstring for why conflating the two is a correctness bug).
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "model",
+    [
+        "gpt-5",
+        "gpt-5-mini",
+        "gpt-5-nano",
+        "gpt-5-pro",
+        "gpt-5-codex",
+        "gpt-5.1",
+        "gpt-5.1-codex",
+        "gpt-5.2",
+        "gpt-5.2-codex",
+        "gpt-5.4",
+        "gpt-5.4-pro",
+        "gpt-5.5",
+        "gpt-5.6-sol",
+        "gpt-6-astra",
+        "gpt-6.1-sol",
+        "o1",
+        "o3",
+        "o4-mini",
+    ],
+)
+def test_is_reasoning_family_is_broad_for_all_known_reasoning_models(model):
+    # Every one of these is confirmed "Reasoning" per Microsoft Learn --
+    # is_reasoning_family() must return True for all of them, even though
+    # reasoning_effort_for_model() only has a verified value for the base
+    # gpt-5/gpt-5-mini/gpt-5-nano/o-series names.
+    assert is_reasoning_family(model) is True
+
+
+@pytest.mark.parametrize(
+    "model",
+    [
+        "gpt-4o",
+        "gpt-4o-mini",
+        "gpt-4.1",
+        "gpt-5-chat",
+        "gpt-5.1-chat",
+        "gpt-5.2-chat",
+        "gpt-5.3-chat",
+        "",
+        None,
+    ],
+)
+def test_is_reasoning_family_false_for_non_reasoning_models(model):
+    assert is_reasoning_family(model) is False
 
 
 # ---------------------------------------------------------------------------

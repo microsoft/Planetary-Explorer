@@ -1,14 +1,16 @@
-"""Unit tests for model_family.validate_and_resolve_model -- the full
-/api/query model-validation + model-name-resolution logic.
+"""Unit tests for model_family.validate_and_resolve_model.
 
-selected_model originates from a raw JSON request body
-(req_body.get('model')), so it can be ANY JSON type a client sends: a
-string, None, a number, a list, a dict, etc. A naive
+This module is not yet wired into any /api/query handler -- these tests
+exercise validate_and_resolve_model() directly, as a standalone function.
+selected_model is expected to eventually originate from a raw JSON
+request body (e.g. req_body.get('model') in a future FastAPI handler),
+so it can be ANY JSON type a client sends: a string, None, a number, a
+list, a dict, etc. A naive
 `selected_model not in {m["id"]: m for m in models}` dict-membership
-check raises `TypeError: unhashable type` if the client sends a list or
-dict for "model" -- this is a real, client-reachable crash if not
-guarded against. The non-string-input tests below lock that guard in
-from the start.
+check raises `TypeError: unhashable type` if given a list or dict for
+"model" -- a real, client-reachable crash were this wired into a request
+handler without this guard. The non-string-input tests below lock that
+guard in from the start.
 """
 
 from __future__ import annotations

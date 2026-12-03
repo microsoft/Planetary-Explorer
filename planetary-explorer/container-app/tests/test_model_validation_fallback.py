@@ -1,6 +1,7 @@
 """Unit tests for model_family.resolve_fallback_model_id -- the
-model-validation fallback-selection logic used when a client-supplied
-model id doesn't exist in the live model list.
+fallback-selection logic intended to be used, in a future caller, when a
+client-supplied model id doesn't exist in a live model list. This module
+is not yet wired into any request handler.
 
 Locks in:
   - the fallback must not be a hardcoded id that may not exist in this
@@ -10,8 +11,8 @@ Locks in:
     hard_default rather than raising.
   - a deployment that's still provisioning (isAvailable=False) must never
     be returned as a fallback, even if it's marked isDefault.
-  - this is the SINGLE precedence rule used everywhere a model needs
-    validating -- never two divergent rules.
+  - this is intended to be the single precedence rule used everywhere a
+    model needs validating -- never two divergent rules.
 """
 
 from __future__ import annotations
