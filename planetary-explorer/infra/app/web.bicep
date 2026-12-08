@@ -15,6 +15,15 @@ param openAiApiKey string = ''
 @secure()
 param azureMapsSubscriptionKey string = ''
 
+@description('AI Foundry / Azure OpenAI account name (the Cognitive Services resource name, NOT the endpoint). Enables model_discovery.discover_models_via_arm -- the live ARM-based /api/models deployment listing -- alongside azureSubscriptionId/azureResourceGroupName below. Empty disables ARM discovery; /api/models falls back to the static model list (see model_discovery.py).')
+param azureOpenAiAccountName string = ''
+
+@description('Subscription ID containing the AI Foundry / Azure OpenAI account, for ARM-based model discovery (Microsoft.CognitiveServices/accounts/deployments). Defaults to the deployment subscription -- override only if the account lives in a different subscription than this container app.')
+param azureSubscriptionId string = subscription().subscriptionId
+
+@description('Resource group containing the AI Foundry / Azure OpenAI account, for ARM-based model discovery. Defaults to this container app resource group -- override only if the account lives in a different resource group.')
+param azureResourceGroupName string = resourceGroup().name
+
 // AI Agent Service
 param azureAiProjectEndpoint string = ''
 
@@ -205,6 +214,22 @@ resource app 'Microsoft.App/containerApps@2023-05-01' = {
             {
               name: 'AZURE_OPENAI_ENDPOINT'
               value: azureOpenAiEndpoint
+            }
+            {
+              // ARM-based live model discovery (model_discovery.
+              // discover_models_via_arm, backing /api/models). All three
+              // of these must be non-empty for discovery to activate;
+              // any missing one degrades to the static model list.
+              name: 'AZURE_OPENAI_ACCOUNT_NAME'
+              value: azureOpenAiAccountName
+            }
+            {
+              name: 'AZURE_SUBSCRIPTION_ID'
+              value: azureSubscriptionId
+            }
+            {
+              name: 'AZURE_RESOURCE_GROUP'
+              value: azureResourceGroupName
             }
             {
               // CRITICAL: Enable Managed Identity authentication for Azure OpenAI

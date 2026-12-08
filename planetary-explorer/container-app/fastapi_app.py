@@ -2575,6 +2575,31 @@ async def get_config():
         },
     }
 
+
+@app.get("/api/models")
+async def get_models_endpoint():
+    """List available Azure OpenAI model deployments for the frontend
+    model selector.
+
+    Attempts live ARM discovery (deployment id + real underlying model
+    name + availability) when managed identity and the required
+    AZURE_SUBSCRIPTION_ID/AZURE_RESOURCE_GROUP/AZURE_OPENAI_ACCOUNT_NAME
+    env vars are configured; degrades to a static list derived from
+    AZURE_OPENAI_AVAILABLE_MODELS/AZURE_OPENAI_DEPLOYMENT_NAME/
+    AZURE_OPENAI_FAST_DEPLOYMENT otherwise. Never raises -- see
+    model_discovery.get_models().
+
+    Thin wrapper by design: the credential-caching logic
+    (get_cached_arm_credential) and all discovery/fallback/caching logic
+    (get_models) live in model_discovery.py, which has no FastAPI import
+    and is unit-tested directly in tests/test_model_discovery.py -- this
+    endpoint body itself has nothing left to unit test.
+    """
+    from model_discovery import get_cached_arm_credential, get_models
+    models = await get_models(get_cached_arm_credential())
+    return {"models": models}
+
+
 @app.get("/api/admin/stac-probe")
 async def stac_probe(
     collection: Optional[str] = None,

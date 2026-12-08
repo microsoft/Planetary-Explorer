@@ -87,8 +87,16 @@ ACR_LOGIN_SERVER=$(az acr show --name "$ACR_NAME" --resource-group "$RESOURCE_GR
 # Resolve Azure OpenAI / AI Foundry account and pick best models. Sets:
 #   AZURE_OPENAI_NAME, AZURE_OPENAI_ENDPOINT, AZURE_OPENAI_KEY,
 #   AZURE_OPENAI_DEPLOYMENT_NAME, AZURE_OPENAI_FAST_DEPLOYMENT,
-#   AZURE_OPENAI_AVAILABLE_MODELS, USE_MANAGED_IDENTITY (may flip to true
-#   when the account has disableLocalAuth=true)
+#   AZURE_OPENAI_AVAILABLE_MODELS, AZURE_SUBSCRIPTION_ID_RESOLVED,
+#   USE_MANAGED_IDENTITY (may flip to true when the account has
+#   disableLocalAuth=true)
+#
+# AZURE_OPENAI_NAME, RESOURCE_GROUP, and AZURE_SUBSCRIPTION_ID_RESOLVED are
+# also passed through to the container app as AZURE_OPENAI_ACCOUNT_NAME /
+# AZURE_RESOURCE_GROUP / AZURE_SUBSCRIPTION_ID so model_discovery.
+# discover_models_via_arm (live ARM-based /api/models listing) can
+# activate -- without all three, /api/models silently falls back to the
+# static AZURE_OPENAI_AVAILABLE_MODELS-derived list above.
 resolve_openai() {
   AZURE_OPENAI_NAME=$(az cognitiveservices account list --resource-group "$RESOURCE_GROUP" --query "[?kind=='AIServices' || kind=='OpenAI'].name | [0]" -o tsv)
   AZURE_OPENAI_KEY=""
@@ -96,6 +104,7 @@ resolve_openai() {
   AZURE_OPENAI_DEPLOYMENT_NAME="gpt-5"
   AZURE_OPENAI_FAST_DEPLOYMENT="gpt-4o-mini"
   AZURE_OPENAI_AVAILABLE_MODELS=""
+  AZURE_SUBSCRIPTION_ID_RESOLVED=$(az account show --query "id" -o tsv 2>/dev/null || echo "")
 
   if [ -z "$AZURE_OPENAI_NAME" ]; then
     echo "  WARNING: No Azure OpenAI / AI Foundry account found in $RESOURCE_GROUP"
@@ -261,6 +270,9 @@ update_container_app() {
       "AZURE_OPENAI_DEPLOYMENT_NAME=${AZURE_OPENAI_DEPLOYMENT_NAME}" \
       "AZURE_OPENAI_FAST_DEPLOYMENT=${AZURE_OPENAI_FAST_DEPLOYMENT}" \
       "AZURE_OPENAI_AVAILABLE_MODELS=${AZURE_OPENAI_AVAILABLE_MODELS}" \
+      "AZURE_OPENAI_ACCOUNT_NAME=${AZURE_OPENAI_NAME}" \
+      "AZURE_SUBSCRIPTION_ID=${AZURE_SUBSCRIPTION_ID_RESOLVED}" \
+      "AZURE_RESOURCE_GROUP=${RESOURCE_GROUP}" \
       "USE_MANAGED_IDENTITY=${USE_MANAGED_IDENTITY}" \
       "AZURE_MAPS_SUBSCRIPTION_KEY=${MAPS_ENV_VALUE}" \
       "ENABLE_PIPELINE_V2=true" \
@@ -312,6 +324,9 @@ create_container_app() {
       "AZURE_OPENAI_DEPLOYMENT_NAME=${AZURE_OPENAI_DEPLOYMENT_NAME}" \
       "AZURE_OPENAI_FAST_DEPLOYMENT=${AZURE_OPENAI_FAST_DEPLOYMENT}" \
       "AZURE_OPENAI_AVAILABLE_MODELS=${AZURE_OPENAI_AVAILABLE_MODELS}" \
+      "AZURE_OPENAI_ACCOUNT_NAME=${AZURE_OPENAI_NAME}" \
+      "AZURE_SUBSCRIPTION_ID=${AZURE_SUBSCRIPTION_ID_RESOLVED}" \
+      "AZURE_RESOURCE_GROUP=${RESOURCE_GROUP}" \
       "USE_MANAGED_IDENTITY=${USE_MANAGED_IDENTITY}" \
       "AZURE_MAPS_SUBSCRIPTION_KEY=${AZURE_MAPS_KEY}" \
       "ENABLE_PIPELINE_V2=true" \
