@@ -452,6 +452,13 @@ module web './app/web.bicep' = if (!empty(containerImage)) {
     azureOpenAiApiKey: azureOpenAiApiKey
     azureOpenAiEndpoint: deployAIFoundry ? (aiFoundry.?outputs.?endpoint ?? '') : azureOpenAiEndpoint
     openAiApiKey: openAiApiKey
+    // ARM-based live model discovery (see model_discovery.py). Account
+    // name only set when this template actually deployed the Foundry
+    // account -- when deployAIFoundry=false (bring-your-own-OpenAI),
+    // there's no account name to resolve here, so discovery stays off
+    // and /api/models uses the static fallback, matching the existing
+    // azureOpenAiEndpoint fallback behavior above.
+    azureOpenAiAccountName: deployAIFoundry ? (aiFoundry.?outputs.?name ?? '') : ''
     // Azure Maps subscription key for geocoding
     azureMapsSubscriptionKey: maps.outputs.primaryKey
     enableAuthentication: enableAuthentication
