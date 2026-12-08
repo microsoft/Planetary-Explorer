@@ -4413,7 +4413,6 @@ async def unified_query_processor(request: Request):
         natural_query = req_body.get('query') or req_body.get('user_query') or 'No query provided'
         session_id = req_body.get('session_id') or req_body.get('conversation_id')
         pin = req_body.get('pin') or req_body.get('vision_pin')  # Pin {lat, lng} (web-ui sends 'vision_pin')
-        selected_model = req_body.get('model', 'gpt-5')  # Model selection from frontend, default to gpt-5
 
         # ================================================================
         # TOP-LEVEL GREETING / IDENTITY SHORT-CIRCUIT
@@ -4534,7 +4533,29 @@ async def unified_query_processor(request: Request):
             logger.warning(f"[GREETING] short-circuit guard failed: {_greet_outer_err}")
 
         
-        logger.info(f"[BOT] Selected Model: {selected_model}")
+        # Model selection from frontend -- validated against the live
+        # models list (model_discovery.get_models, PR #50) via
+        # model_family.validate_and_resolve_model (PR #45) rather than
+        # trusted as-is. req_body.get('model') is raw client JSON and can
+        # be any type (string, None, a number, a list, a dict) or an id
+        # that doesn't exist / isn't available -- validate_and_resolve_model
+        # guards against both, falling back to the live default (or
+        # 'gpt-5' if none is resolvable) rather than ever passing an
+        # unvalidated client string straight to semantic_translator.set_model
+        # (which would otherwise accept literally anything, including a
+        # deployment name the client has no business selecting). hard_default
+        # matches this endpoint's prior literal default of 'gpt-5'. Deferred
+        # until after the greeting short-circuit above (which returns early
+        # without ever needing a model) so a plain "hi" doesn't pay for an
+        # ARM/cache round-trip it has no use for.
+        from model_discovery import get_cached_arm_credential, get_models as _get_available_models
+        from model_family import validate_and_resolve_model as _validate_and_resolve_model
+        _available_models = await _get_available_models(get_cached_arm_credential())
+        selected_model, selected_model_name = _validate_and_resolve_model(
+            req_body.get('model'), _available_models, hard_default='gpt-5'
+        )
+
+        logger.info(f"[BOT] Selected Model: {selected_model}" + (f" ({selected_model_name})" if selected_model_name else ""))
         
         # Set the active model on the semantic translator before processing
         if semantic_translator:
