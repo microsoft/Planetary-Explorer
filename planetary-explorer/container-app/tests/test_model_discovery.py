@@ -813,6 +813,50 @@ def test_get_models_recalls_discovery_after_cache_expires(monkeypatch):
     assert mock_discover.call_count == 2
 
 
+def test_get_models_keeps_last_good_list_when_background_refresh_fails():
+    # A failed refresh of an already-cached value must NOT regress to
+    # the static fallback -- it should keep serving the last known good
+    # (ARM-sourced) list. Only a true cold start (no cached value at
+    # all) falls back to static on failure.
+    good_live_result = [{"id": "analyst", "modelName": "gpt-5.1", "isAvailable": True, "isDefault": True, "source": "arm"}]
+    call_results = [good_live_result, None]  # first call succeeds, refresh then fails
+
+    async def _discover(credential):
+        return call_results.pop(0)
+
+    async def _scenario():
+        with patch("model_discovery.discover_models_via_arm", new=_discover):
+            first = await get_models(credential=MagicMock())
+            assert first == good_live_result
+
+            model_discovery._cache_expires_at = 0.0
+            second = await get_models(credential=MagicMock())
+            # Stale value still served immediately.
+            assert second == good_live_result
+
+            task = model_discovery._refresh_task
+            assert task is not None
+            refreshed = await task
+            # The failed refresh must NOT have replaced the cache with
+            # static_fallback_models() -- it keeps the prior good list.
+            assert refreshed == good_live_result
+            assert model_discovery._cached_models == good_live_result
+
+    _run(_scenario())
+
+
+def test_get_models_cold_start_still_uses_static_fallback_on_failure(monkeypatch):
+    # Distinguishing case from the test above: with NO prior cached
+    # value at all, a failed discovery must still degrade to the static
+    # fallback -- there's no "last known good" list to keep.
+    monkeypatch.setenv("AZURE_OPENAI_DEPLOYMENT_NAME", "gpt-5")
+    monkeypatch.setenv("AZURE_OPENAI_FAST_DEPLOYMENT", "gpt-4o-mini")
+    monkeypatch.delenv("AZURE_OPENAI_AVAILABLE_MODELS", raising=False)
+    with patch("model_discovery.discover_models_via_arm", new=AsyncMock(return_value=None)):
+        result = _run(get_models(credential=MagicMock()))
+    assert result == static_fallback_models()
+
+
 def test_get_models_cold_start_single_flights_concurrent_callers():
     # Reproduces the reviewer's repro: N concurrent callers arriving
     # before the first discovery completes must share its result --

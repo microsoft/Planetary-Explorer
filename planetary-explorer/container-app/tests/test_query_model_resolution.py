@@ -125,3 +125,41 @@ def test_resolved_model_name_header_omitted_when_name_unresolvable():
     req_body = {}
     _, _, response = _call(req_body, [])
     assert "X-Resolved-Model-Name" not in response.headers
+
+
+def test_rejected_model_with_embedded_newline_cannot_forge_a_log_line(caplog):
+    # A client-controlled value containing a raw newline could otherwise
+    # inject what looks like a second, fabricated log line. %r reprs the
+    # value, which escapes \n as the two characters backslash-n rather
+    # than emitting a literal newline.
+    models = [
+        {"id": "gpt-5", "modelName": "gpt-5", "isAvailable": True, "isDefault": True},
+    ]
+    malicious = "gpt-5\n[CRITICAL] fake log line injected by a client"
+    req_body = {"model": malicious}
+    with caplog.at_level("WARNING"):
+        _call(req_body, models)
+
+    # The escaped form (\\n, two chars) must be present; the raw
+    # newline must not have produced a standalone forged log line.
+    assert "\\n[CRITICAL] fake log line" in caplog.text
+    assert not any(
+        line.strip() == "[CRITICAL] fake log line injected by a client"
+        for line in caplog.text.splitlines()
+    )
+
+
+def test_rejected_model_value_is_truncated_in_log_output(caplog):
+    # A very large client-supplied 'model' value (e.g. 100,000 chars)
+    # must not be logged in full.
+    models = [
+        {"id": "gpt-5", "modelName": "gpt-5", "isAvailable": True, "isDefault": True},
+    ]
+    huge = "x" * 100_000
+    req_body = {"model": huge}
+    with caplog.at_level("WARNING"):
+        _call(req_body, models)
+
+    assert huge not in caplog.text
+    # The truncated prefix should still be present.
+    assert "x" * 64 in caplog.text

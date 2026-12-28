@@ -61,22 +61,27 @@ Two paths, by design:
 
 ``get_models(credential)`` is the single entry point a caller (the
 ``/api/models`` endpoint) should use: it never raises. Any failure
-during ARM discovery degrades to the static fallback rather than
-breaking the endpoint -- a client-facing model list must always return
-*something* usable, even in a misconfigured or network-degraded
-environment. Results are cached process-wide for
-``_RESULT_CACHE_TTL_SECONDS`` -- without a cache, N concurrent
-``/api/models`` requests (the endpoint has no auth requirement unless
-``enableAuthentication``/the in-process Entra middleware is turned on)
-would each trigger their own ARM round-trip (or, in static-fallback
-mode, needlessly re-parse the same env vars every time). The cache
-additionally single-flights the cold-start case (no cached value yet --
-an ``asyncio.Lock`` ensures only the first of N concurrent cold callers
-actually performs discovery; the rest wait for that result rather than
-each firing their own request) and serves a stale cached value
-immediately once one exists, kicking off at most one background refresh
-task rather than blocking the caller (or every concurrent caller) on a
-fresh ARM round-trip for every cache-expiry boundary.
+during ARM discovery degrades to the static fallback -- but ONLY when
+there is no previously-cached value at all (true cold start) -- rather
+than breaking the endpoint; a client-facing model list must always
+return *something* usable, even in a misconfigured or network-degraded
+environment. A failed *refresh* of an already-cached value does NOT
+regress to the static fallback: it keeps serving the last known good
+(usually more accurate, ARM-sourced) list rather than discarding it for
+a transient discovery hiccup -- see ``_refresh_models``. Results are
+cached process-wide for ``_RESULT_CACHE_TTL_SECONDS`` -- without a
+cache, N concurrent ``/api/models`` requests (the endpoint has no auth
+requirement unless ``enableAuthentication``/the in-process Entra
+middleware is turned on) would each trigger their own ARM round-trip
+(or, in static-fallback mode, needlessly re-parse the same env vars
+every time). The cache additionally single-flights the cold-start case
+(no cached value yet -- an ``asyncio.Lock`` ensures only the first of N
+concurrent cold callers actually performs discovery; the rest wait for
+that result rather than each firing their own request) and serves a
+stale cached value immediately once one exists, kicking off at most one
+background refresh task rather than blocking the caller (or every
+concurrent caller) on a fresh ARM round-trip for every cache-expiry
+boundary.
 
 Each returned model dict has the shape
 ``{"id": str, "modelName": str, "isAvailable": bool, "isDefault": bool,
@@ -476,6 +481,17 @@ async def _refresh_models(credential: Any) -> List[Dict[str, Any]]:
     """Perform discovery (or fall back to static) and update the
     process-wide cache. Shared by both the cold-start and
     background-refresh paths in ``get_models()``.
+
+    A failed refresh (``discover_models_via_arm`` returns ``None`` --
+    couldn't complete discovery this time) does NOT discard an already-
+    cached good list in favor of the static fallback: a previously
+    successful ARM result is more accurate than the static list (it
+    reflects real deployment names/availability, not just configured
+    env vars), so a transient ARM hiccup shouldn't make ``/api/models``
+    regress to worse data for a full TTL window just because the most
+    recent refresh attempt happened to fail. The static fallback is only
+    ever used when there is no prior cached value at all (true cold
+    start with no history to fall back on).
     """
     global _cached_models, _cache_expires_at
     try:
@@ -484,7 +500,17 @@ async def _refresh_models(credential: Any) -> List[Dict[str, Any]]:
         logger.warning("[MODEL-DISCOVERY] unexpected error during ARM discovery: %s", exc)
         live = None
 
-    result = live if live is not None else static_fallback_models()
+    if live is not None:
+        result = live
+    elif _cached_models is not None:
+        logger.info(
+            "[MODEL-DISCOVERY] refresh failed -- keeping last known good "
+            "models list instead of regressing to the static fallback"
+        )
+        result = _cached_models
+    else:
+        result = static_fallback_models()
+
     _cached_models = result
     _cache_expires_at = time.monotonic() + _RESULT_CACHE_TTL_SECONDS
     return result

@@ -360,6 +360,16 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
+    # allow_headers controls which REQUEST headers a cross-origin
+    # browser client may send; it has no effect on which RESPONSE
+    # headers that client's JS is allowed to read back. Browsers only
+    # expose a small "simple response header" allowlist by default
+    # (Content-Type, Content-Length, etc.) -- any custom response
+    # header (e.g. /api/query's X-Resolved-Model/X-Resolved-Model-Name)
+    # must be explicitly listed here or a cross-origin web-ui build can
+    # never read it via fetch()/XHR, even though curl/same-origin
+    # requests see it fine.
+    expose_headers=["X-Resolved-Model", "X-Resolved-Model-Name"],
 )
 
 # Add Entra ID JWT auth middleware (validates Bearer tokens on protected routes)
@@ -4451,13 +4461,13 @@ async def _resolve_and_apply_query_model(
 
     if isinstance(raw_requested_model, str) and raw_requested_model and raw_requested_model != selected_model:
         logger.warning(
-            f"[BOT] Requested model '{raw_requested_model}' is unknown or unavailable -- "
-            f"falling back to '{selected_model}'"
+            "[BOT] Requested model %r is unknown or unavailable -- falling back to %r",
+            raw_requested_model[:64], selected_model,
         )
     elif raw_requested_model is not None and not isinstance(raw_requested_model, str):
         logger.warning(
-            f"[BOT] Requested 'model' was not a string ({type(raw_requested_model).__name__}: "
-            f"{raw_requested_model!r}) -- falling back to '{selected_model}'"
+            "[BOT] Requested 'model' was not a string (%s: %r) -- falling back to %r",
+            type(raw_requested_model).__name__, str(raw_requested_model)[:64], selected_model,
         )
 
     req_body['model'] = selected_model
@@ -4770,6 +4780,13 @@ async def unified_query_processor(request: Request, response: Response):
                 logger.exception(f"[PIPELINE] failed: {_v2_err}")
                 return JSONResponse(
                     status_code=500,
+                    # FastAPI ignores headers set on the injected `response`
+                    # object when a handler returns a Response subclass
+                    # (e.g. JSONResponse) directly instead of a plain dict --
+                    # the X-Resolved-Model(-Name) headers set earlier by
+                    # _resolve_and_apply_query_model would otherwise be
+                    # silently dropped on this error path.
+                    headers=dict(response.headers),
                     content={
                         "success": False,
                         "action": "error",
@@ -4869,7 +4886,11 @@ async def unified_query_processor(request: Request, response: Response):
             }
         # ANALYZE / LOAD_AND_ANALYZE — v2 owns the answer end-to-end.
         if v2_result.get("action") in ("ANALYZE", "LOAD_AND_ANALYZE"):
-            return JSONResponse(content={
+            return JSONResponse(
+                # See the error-path JSONResponse above for why headers=
+                # must be passed explicitly here.
+                headers=dict(response.headers),
+                content={
                 "session_id": session_id,
                 "answer": v2_result.get("answer", ""),
                 "response": v2_result.get("answer", ""),
@@ -4914,7 +4935,11 @@ async def unified_query_processor(request: Request, response: Response):
             elif not navigate_payload:
                 logger.warning(f"[PIPELINE-V2] NAVIGATE: agent returned no navigate_to payload for {location_display!r}")
 
-            return JSONResponse(content={
+            return JSONResponse(
+                # See the error-path JSONResponse above for why headers=
+                # must be passed explicitly here.
+                headers=dict(response.headers),
+                content={
                 "session_id": session_id,
                 "success": True,
                 "answer": v2_result.get("answer", ""),
