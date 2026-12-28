@@ -503,7 +503,19 @@ async def _refresh_models(credential: Any) -> List[Dict[str, Any]]:
     if live is not None:
         result = live
     elif _cached_models is not None:
-        logger.info(
+        # debug, not info/warning: in any environment where ARM discovery
+        # isn't configured at all (e.g. a bring-your-own-OpenAI deployment
+        # with no AZURE_SUBSCRIPTION_ID/AZURE_RESOURCE_GROUP/
+        # AZURE_OPENAI_ACCOUNT_NAME -- a normal, supported configuration,
+        # not a failure), discover_models_via_arm returns None on every
+        # single refresh by design, so this branch would otherwise log at
+        # a visible level on every TTL expiry forever in a perfectly
+        # healthy deployment. discover_models_via_arm already logs its own
+        # specific reason (missing config / token failure / network error
+        # / bad response) at info/warning -- this message only adds
+        # context about the caching decision made as a result, which is
+        # only interesting when actively debugging the cache itself.
+        logger.debug(
             "[MODEL-DISCOVERY] refresh failed -- keeping last known good "
             "models list instead of regressing to the static fallback"
         )
@@ -534,9 +546,25 @@ async def get_models(credential: Any = None) -> List[Dict[str, Any]]:
       the stale value is returned immediately without waiting, and at
       most one background refresh task is scheduled to repopulate the
       cache for subsequent callers -- avoids every caller paying a full
-      ARM round-trip latency hit at each TTL boundary, at the cost of
-      callers occasionally seeing a value up to one extra refresh cycle
-      old.
+      ARM round-trip latency hit at each TTL boundary. NOTE this is NOT
+      bounded to "at most one extra refresh cycle old": because a
+      failed refresh keeps the last known good list rather than falling
+      back to static (see ``_refresh_models``), if ARM discovery stays
+      broken/unreachable indefinitely, the same stale list keeps being
+      served indefinitely -- including a deployment that has since been
+      deleted or renamed, which would incorrectly stay selectable via
+      ``model_family.validate_and_resolve_model`` until ARM becomes
+      reachable again. This is an accepted tradeoff (stale-but-plausible
+      beats flapping to the static fallback on every transient ARM
+      hiccup) but is NOT self-healing on its own within any particular
+      bound -- there is currently no separate staleness ceiling that
+      forces a fall-through to the static list after N consecutive
+      failed refreshes. Flagged as a possible follow-up rather than
+      implemented here, since picking a sensible N requires judgment
+      about how long a real ARM outage should be tolerated before
+      preferring a known-safe static list over an increasingly-stale
+      live one -- a tradeoff this PR's reviewer should weigh in on
+      rather than have silently decided for them.
 
     Args:
         credential: An azure-identity credential to use for ARM

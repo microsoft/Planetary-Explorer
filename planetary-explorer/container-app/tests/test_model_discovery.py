@@ -845,6 +845,36 @@ def test_get_models_keeps_last_good_list_when_background_refresh_fails():
     _run(_scenario())
 
 
+def test_get_models_logs_routine_unconfigured_refresh_at_debug_only(caplog):
+    # With ARM discovery never configured (a normal, supported bring-
+    # your-own-OpenAI deployment -- NOT a failure), every single TTL
+    # refresh forever calls discover_models_via_arm, which returns None
+    # by design. Keeping the last-good (here: the static) list on that
+    # "failure" must not spam info/warning-level logs on every refresh
+    # cycle in an otherwise perfectly healthy deployment.
+    good_static_result = [{"id": "gpt-5", "modelName": "gpt-5", "isAvailable": True, "isDefault": True, "source": "static"}]
+
+    async def _scenario():
+        with patch("model_discovery.discover_models_via_arm", new=AsyncMock(return_value=None)), patch(
+            "model_discovery.static_fallback_models", return_value=good_static_result
+        ):
+            await get_models(credential=None)
+            model_discovery._cache_expires_at = 0.0
+            await get_models(credential=None)
+            task = model_discovery._refresh_task
+            assert task is not None
+            await task
+
+    with caplog.at_level("DEBUG", logger="model_discovery"):
+        _run(_scenario())
+
+    warning_and_above = [r for r in caplog.records if r.levelname in ("INFO", "WARNING", "ERROR", "CRITICAL")]
+    assert not any("refresh failed" in r.message for r in warning_and_above)
+    assert any(
+        r.levelname == "DEBUG" and "refresh failed" in r.message for r in caplog.records
+    )
+
+
 def test_get_models_cold_start_still_uses_static_fallback_on_failure(monkeypatch):
     # Distinguishing case from the test above: with NO prior cached
     # value at all, a failed discovery must still degrade to the static
