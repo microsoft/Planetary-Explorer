@@ -3,7 +3,7 @@
 # Wave 5: Semantic Kernel retired; routing handled by RouterAgent (Microsoft Agent
 # Framework) with deterministic pre-checks + AsyncAzureOpenAI classifier.
 
-from fastapi import FastAPI, HTTPException, Request, Body, UploadFile, File
+from fastapi import FastAPI, HTTPException, Request, Response, Body, UploadFile, File
 from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
@@ -4388,8 +4388,90 @@ async def resilience_snapshot(
     )
 
 
+async def _resolve_and_apply_query_model(
+    req_body: Dict[str, Any], response: Response
+) -> "Tuple[str, Optional[str]]":
+    """Resolve ``/api/query``'s client-supplied ``model`` against the
+    live models list, mutating ``req_body`` and ``response`` in place,
+    and return the resolved ``(model_id, model_name)``.
+
+    Extracted into its own function (rather than left inline in
+    ``unified_query_processor``) specifically so it's directly
+    unit-testable without driving the full ~3000-line endpoint through
+    ``TestClient`` -- see ``tests/test_query_model_resolution.py``,
+    which imports and calls this function the same way
+    ``tests/test_pro_render_defaults.py`` already imports and calls
+    ``_infer_pro_render_defaults`` from this module.
+
+    Validates via ``model_family.validate_and_resolve_model`` (PR #45)
+    against the live models list from ``model_discovery.get_models``
+    (PR #50) rather than trusting ``req_body.get('model')`` as-is.
+    ``req_body.get('model')`` is raw client JSON and can be any type
+    (string, None, a number, a list, a dict) or an id that doesn't
+    exist / isn't available -- ``validate_and_resolve_model`` guards
+    against both, falling back to ``resolve_fallback_model_id``'s
+    precedence (the live list's ``isDefault`` entry -> first available
+    live entry -> ``hard_default='gpt-5'``, used only when no live list
+    entry is resolvable at all, e.g. discovery totally unreachable AND
+    the static fallback list is somehow empty).
+
+    NOTE: the resolved default is NOT always ``'gpt-5'`` -- if a
+    bring-your-own deployment's ``AZURE_OPENAI_DEPLOYMENT_NAME`` (or
+    ARM's ``isDefault`` flag) names e.g. ``'gpt-4o'``, an omitted/
+    invalid client ``model`` now resolves to ``'gpt-4o'``, not
+    ``'gpt-5'``; ``hard_default`` is strictly the last-resort floor, not
+    "the default".
+
+    Side effects (both intentional, both part of this function's
+    contract -- see ``model_family.validate_and_resolve_model``'s
+    docstring):
+    - ``req_body['model']``/``req_body['model_name']`` are overwritten
+      with the resolved values, so every downstream consumer of
+      ``req_body`` sees the validated id/name rather than the raw,
+      unvalidated client value.
+    - ``response.headers['X-Resolved-Model']`` (and
+      ``X-Resolved-Model-Name`` when a real model name is known) are
+      set, so the client can see which model was actually used even
+      when its request was silently rejected and redirected to the
+      default -- the prior behavior logged nothing and returned nothing
+      naming the model actually used.
+
+    Also logs a warning when the raw requested value is rejected (unknown/
+    unavailable model id, or a non-string value) -- the prior behavior
+    silently substituted the default with zero visibility into why.
+    """
+    from model_discovery import get_cached_arm_credential, get_models as _get_available_models
+    from model_family import validate_and_resolve_model as _validate_and_resolve_model
+
+    available_models = await _get_available_models(get_cached_arm_credential())
+    raw_requested_model = req_body.get('model')
+    selected_model, selected_model_name = _validate_and_resolve_model(
+        raw_requested_model, available_models, hard_default='gpt-5'
+    )
+
+    if isinstance(raw_requested_model, str) and raw_requested_model and raw_requested_model != selected_model:
+        logger.warning(
+            f"[BOT] Requested model '{raw_requested_model}' is unknown or unavailable -- "
+            f"falling back to '{selected_model}'"
+        )
+    elif raw_requested_model is not None and not isinstance(raw_requested_model, str):
+        logger.warning(
+            f"[BOT] Requested 'model' was not a string ({type(raw_requested_model).__name__}: "
+            f"{raw_requested_model!r}) -- falling back to '{selected_model}'"
+        )
+
+    req_body['model'] = selected_model
+    req_body['model_name'] = selected_model_name
+
+    response.headers["X-Resolved-Model"] = selected_model
+    if selected_model_name:
+        response.headers["X-Resolved-Model-Name"] = selected_model_name
+
+    return selected_model, selected_model_name
+
+
 @app.post("/api/query")
-async def unified_query_processor(request: Request):
+async def unified_query_processor(request: Request, response: Response):
     """
     Unified query processor that combines Router Function logic with direct STAC search
     This implements the complete Planetary Explorer query processing pipeline
@@ -4533,27 +4615,12 @@ async def unified_query_processor(request: Request):
             logger.warning(f"[GREETING] short-circuit guard failed: {_greet_outer_err}")
 
         
-        # Model selection from frontend -- validated against the live
-        # models list (model_discovery.get_models, PR #50) via
-        # model_family.validate_and_resolve_model (PR #45) rather than
-        # trusted as-is. req_body.get('model') is raw client JSON and can
-        # be any type (string, None, a number, a list, a dict) or an id
-        # that doesn't exist / isn't available -- validate_and_resolve_model
-        # guards against both, falling back to the live default (or
-        # 'gpt-5' if none is resolvable) rather than ever passing an
-        # unvalidated client string straight to semantic_translator.set_model
-        # (which would otherwise accept literally anything, including a
-        # deployment name the client has no business selecting). hard_default
-        # matches this endpoint's prior literal default of 'gpt-5'. Deferred
-        # until after the greeting short-circuit above (which returns early
-        # without ever needing a model) so a plain "hi" doesn't pay for an
-        # ARM/cache round-trip it has no use for.
-        from model_discovery import get_cached_arm_credential, get_models as _get_available_models
-        from model_family import validate_and_resolve_model as _validate_and_resolve_model
-        _available_models = await _get_available_models(get_cached_arm_credential())
-        selected_model, selected_model_name = _validate_and_resolve_model(
-            req_body.get('model'), _available_models, hard_default='gpt-5'
-        )
+        # Resolve the client-requested model against the live models list
+        # -- see _resolve_and_apply_query_model's docstring. Deferred
+        # until after the greeting short-circuit above (which returns
+        # early without ever needing a model) so a plain "hi" doesn't pay
+        # for an ARM/cache round-trip it has no use for.
+        selected_model, selected_model_name = await _resolve_and_apply_query_model(req_body, response)
 
         logger.info(f"[BOT] Selected Model: {selected_model}" + (f" ({selected_model_name})" if selected_model_name else ""))
         

@@ -15,6 +15,7 @@ import asyncio
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
+import pytest
 
 import model_discovery
 from model_discovery import (
@@ -117,6 +118,111 @@ def test_static_fallback_filters_non_chat_models_from_available_models(monkeypat
     ids = [m["id"] for m in models]
     assert "text-embedding-3-small" not in ids
     assert ids == ["gpt-5", "gpt-4o-mini"]
+
+
+def test_static_fallback_marks_default_when_present_but_not_first(monkeypatch):
+    # The configured default DOES exist in AZURE_OPENAI_AVAILABLE_MODELS
+    # but isn't the first entry -- must mark that entry (not entry[0])
+    # as isDefault, and leave the others False. Distinct from the
+    # "stale" reassignment test above, which covers the case where the
+    # default ISN'T present at all.
+    monkeypatch.setenv("AZURE_OPENAI_DEPLOYMENT_NAME", "gpt-4o-mini")
+    monkeypatch.setenv("AZURE_OPENAI_AVAILABLE_MODELS", "gpt-5,gpt-4o,gpt-4o-mini")
+    models = static_fallback_models()
+    assert [m["isDefault"] for m in models] == [False, False, True]
+
+
+def test_static_fallback_default_match_is_case_insensitive(monkeypatch):
+    monkeypatch.setenv("AZURE_OPENAI_DEPLOYMENT_NAME", "GPT-4O-MINI")
+    monkeypatch.setenv("AZURE_OPENAI_AVAILABLE_MODELS", "gpt-5,gpt-4o-mini")
+    models = static_fallback_models()
+    by_id = {m["id"]: m for m in models}
+    assert by_id["gpt-4o-mini"]["isDefault"] is True
+    assert by_id["gpt-5"]["isDefault"] is False
+
+
+# ---------------------------------------------------------------------------
+# _is_chat_capable_model_name -- the deny-list filter shared by both
+# discover_models_via_arm and static_fallback_models.
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "model_name",
+    [
+        "text-embedding-3-small",
+        "text-embedding-ada-002",
+        "whisper",
+        "tts-hd",
+        "dall-e-3",
+        "gpt-image-1",
+        # Previously missed by a "gpt-"-prefixed deny-list entry (fixed):
+        # these don't have "gpt-" immediately before the capability word.
+        "gpt-4o-realtime-preview",
+        "gpt-4o-mini-realtime-preview",
+        "gpt-4o-transcribe",
+        "gpt-4o-mini-transcribe",
+        "gpt-realtime-mini",
+        "gpt-realtime-whisper",
+        "gpt-live-transcribe",
+        "gpt-audio-mini",
+        "gpt-4o-audio-preview",
+        "sora-2",
+        "computer-use-preview",
+        "text-moderation-latest",
+        # Case-insensitivity.
+        "TEXT-EMBEDDING-3-SMALL",
+        "Gpt-4o-Realtime-Preview",
+    ],
+)
+def test_is_chat_capable_model_name_false_for_non_chat_models(model_name):
+    assert model_discovery._is_chat_capable_model_name(model_name) is False
+
+
+@pytest.mark.parametrize(
+    "model_name",
+    [
+        "gpt-5",
+        "gpt-5-mini",
+        "gpt-5-pro",
+        "gpt-5.1",
+        "gpt-5-codex",
+        "gpt-4o",
+        "gpt-4o-mini",
+        "gpt-4.1",
+        "o1",
+        "o3-mini",
+        "analyst",  # an arbitrary deployment name, not a real model name
+        "",
+        None,
+    ],
+)
+def test_is_chat_capable_model_name_true_for_chat_models(model_name):
+    assert model_discovery._is_chat_capable_model_name(model_name) is True
+
+
+# ---------------------------------------------------------------------------
+# Constants -- pinned against hardcoded literals, NOT against
+# themselves. A test that compares e.g. `_ARM_DEPLOYMENTS_API_VERSION`
+# to itself (as a prior version of
+# test_discover_sends_expected_arm_request_shape did) is a tautology
+# that can never fail, regardless of what the constant's value is --
+# these assertions exist specifically to catch an accidental/
+# unintentional change to a value with real external meaning (the ARM
+# API version, the pagination safety cap, the cache TTL).
+# ---------------------------------------------------------------------------
+
+
+def test_arm_api_version_is_pinned_to_a_real_literal():
+    assert model_discovery._ARM_DEPLOYMENTS_API_VERSION == "2023-05-01"
+
+
+def test_max_arm_pages_is_pinned_to_a_real_literal():
+    assert model_discovery._MAX_ARM_PAGES == 20
+
+
+def test_result_cache_ttl_is_pinned_to_a_real_literal():
+    assert model_discovery._RESULT_CACHE_TTL_SECONDS == 45.0
 
 
 # ---------------------------------------------------------------------------
@@ -315,6 +421,28 @@ def test_discover_reassigns_default_when_configured_name_is_stale(monkeypatch):
     assert by_id["available-one"]["isDefault"] is True
 
 
+def test_discover_default_match_is_case_insensitive(monkeypatch):
+    monkeypatch.setenv("AZURE_SUBSCRIPTION_ID", "sub")
+    monkeypatch.setenv("AZURE_RESOURCE_GROUP", "rg")
+    monkeypatch.setenv("AZURE_OPENAI_ACCOUNT_NAME", "acct")
+    # Configured default is uppercase; the live deployment name is
+    # lowercase (or vice versa in practice) -- must still match.
+    monkeypatch.setenv("AZURE_OPENAI_DEPLOYMENT_NAME", "GPT-5")
+
+    credential = MagicMock()
+    credential.get_token.return_value = _make_token()
+
+    payload = _arm_response(
+        [{"name": "gpt-5", "properties": {"model": {"name": "gpt-5"}, "provisioningState": "Succeeded"}}]
+    )
+
+    mock_client = _mock_client_returning(payload)
+    with patch("model_discovery.httpx.AsyncClient", return_value=mock_client):
+        result = _run(discover_models_via_arm(credential))
+
+    assert result[0]["isDefault"] is True
+
+
 def test_discover_follows_next_link_pagination(monkeypatch):
     monkeypatch.setenv("AZURE_SUBSCRIPTION_ID", "sub")
     monkeypatch.setenv("AZURE_RESOURCE_GROUP", "rg")
@@ -345,6 +473,86 @@ def test_discover_follows_next_link_pagination(monkeypatch):
     second_call_args, second_call_kwargs = mock_client.get.call_args_list[1]
     assert second_call_args[0] == page_one["nextLink"]
     assert second_call_kwargs.get("params") is None
+
+
+def test_discover_rejects_nextlink_pointing_at_a_different_host(monkeypatch):
+    # ARM's own response controls nextLink -- blindly following it with
+    # the bearer token attached would exfiltrate it to whatever host the
+    # response named, if that host were ever anything other than ARM
+    # itself (compromised/misbehaving proxy, cache poisoning, a future
+    # ARM bug). Must abort discovery (None) rather than follow it.
+    monkeypatch.setenv("AZURE_SUBSCRIPTION_ID", "sub")
+    monkeypatch.setenv("AZURE_RESOURCE_GROUP", "rg")
+    monkeypatch.setenv("AZURE_OPENAI_ACCOUNT_NAME", "acct")
+
+    credential = MagicMock()
+    credential.get_token.return_value = _make_token()
+
+    page_one = _arm_response(
+        [{"name": "page-one-deployment", "properties": {"model": {"name": "gpt-5"}, "provisioningState": "Succeeded"}}],
+        next_link="https://evil.example.com/fake-next-link?api-version=2023-05-01",
+    )
+
+    mock_client = _mock_client_returning(page_one)
+    with patch("model_discovery.httpx.AsyncClient", return_value=mock_client):
+        result = _run(discover_models_via_arm(credential))
+
+    assert result is None
+    # The malicious nextLink must never actually be requested -- only
+    # the first (legitimate) page's .get() call happens.
+    assert mock_client.get.call_count == 1
+
+
+def test_discover_rejects_nextlink_with_non_https_scheme(monkeypatch):
+    monkeypatch.setenv("AZURE_SUBSCRIPTION_ID", "sub")
+    monkeypatch.setenv("AZURE_RESOURCE_GROUP", "rg")
+    monkeypatch.setenv("AZURE_OPENAI_ACCOUNT_NAME", "acct")
+
+    credential = MagicMock()
+    credential.get_token.return_value = _make_token()
+
+    page_one = _arm_response(
+        [{"name": "page-one-deployment", "properties": {"model": {"name": "gpt-5"}, "provisioningState": "Succeeded"}}],
+        next_link="http://management.azure.com/fake-next-link?api-version=2023-05-01",
+    )
+
+    mock_client = _mock_client_returning(page_one)
+    with patch("model_discovery.httpx.AsyncClient", return_value=mock_client):
+        result = _run(discover_models_via_arm(credential))
+
+    assert result is None
+    assert mock_client.get.call_count == 1
+
+
+def test_discover_returns_none_when_page_cap_exceeded(monkeypatch):
+    # If the (capped) pagination loop never sees a null nextLink, the
+    # accumulated partial list must NOT be returned as-is -- that would
+    # be indistinguishable from an account that genuinely has exactly
+    # that many deployments, silently omitting the rest.
+    monkeypatch.setenv("AZURE_SUBSCRIPTION_ID", "sub")
+    monkeypatch.setenv("AZURE_RESOURCE_GROUP", "rg")
+    monkeypatch.setenv("AZURE_OPENAI_ACCOUNT_NAME", "acct")
+    monkeypatch.setattr(model_discovery, "_MAX_ARM_PAGES", 2)
+
+    credential = MagicMock()
+    credential.get_token.return_value = _make_token()
+
+    def _page(n):
+        return _arm_response(
+            [{"name": f"deployment-{n}", "properties": {"model": {"name": "gpt-5"}, "provisioningState": "Succeeded"}}],
+            next_link=f"https://management.azure.com/page-{n + 1}?api-version=2023-05-01",
+        )
+
+    # 3 pages offered, every one (including the last) still carries a
+    # nextLink -- simulates an account/response that never terminates
+    # pagination within the (monkeypatched) 2-page cap.
+    mock_client = _mock_client_returning(_page(1), _page(2), _page(3))
+    with patch("model_discovery.httpx.AsyncClient", return_value=mock_client):
+        result = _run(discover_models_via_arm(credential))
+
+    assert result is None
+    # Exactly 2 pages fetched (the cap) before aborting -- not a 3rd.
+    assert mock_client.get.call_count == 2
 
 
 def test_discover_returns_empty_list_for_zero_deployments(monkeypatch):
@@ -581,12 +789,51 @@ def test_get_models_recalls_discovery_after_cache_expires(monkeypatch):
     mock_discover = AsyncMock(
         return_value=[{"id": "a", "modelName": "a", "isAvailable": True, "isDefault": True, "source": "arm"}]
     )
-    with patch("model_discovery.discover_models_via_arm", new=mock_discover):
-        _run(get_models(credential=MagicMock()))
-        # Simulate TTL expiry without sleeping in the test.
-        model_discovery._cache_expires_at = 0.0
-        _run(get_models(credential=MagicMock()))
+
+    async def _scenario():
+        with patch("model_discovery.discover_models_via_arm", new=mock_discover):
+            first = await get_models(credential=MagicMock())
+            # Simulate TTL expiry without sleeping in the test.
+            model_discovery._cache_expires_at = 0.0
+            # Stale-but-present: this call must return the stale value
+            # immediately (not block on a fresh ARM round-trip) and
+            # merely schedule a background refresh.
+            second = await get_models(credential=MagicMock())
+            assert second == first
+            assert mock_discover.call_count == 1
+            # Let the scheduled background refresh actually run and
+            # complete, within this same event loop (asyncio.run() would
+            # otherwise cancel it as a dangling task the instant the
+            # coroutine passed to it returns).
+            task = model_discovery._refresh_task
+            assert task is not None
+            await task
+
+    _run(_scenario())
     assert mock_discover.call_count == 2
+
+
+def test_get_models_cold_start_single_flights_concurrent_callers():
+    # Reproduces the reviewer's repro: N concurrent callers arriving
+    # before the first discovery completes must share its result --
+    # discover_models_via_arm must be called exactly once, not once per
+    # concurrent caller.
+    call_count = 0
+
+    async def _slow_discover(credential):
+        nonlocal call_count
+        call_count += 1
+        await asyncio.sleep(0)  # yield control so concurrent callers actually overlap
+        return [{"id": "a", "modelName": "a", "isAvailable": True, "isDefault": True, "source": "arm"}]
+
+    async def _scenario():
+        with patch("model_discovery.discover_models_via_arm", new=_slow_discover):
+            results = await asyncio.gather(*(get_models(credential=MagicMock()) for _ in range(25)))
+        return results
+
+    results = _run(_scenario())
+    assert call_count == 1
+    assert all(r == results[0] for r in results)
 
 
 # ---------------------------------------------------------------------------

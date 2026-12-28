@@ -277,10 +277,10 @@ def validate_and_resolve_model(
     and resolve its real model name, in one place.
 
     ``selected_model`` is intentionally typed ``Any``, not ``Optional[str]``
-    -- it's expected to originate from a raw JSON request body in a
-    future caller (e.g. ``req_body.get('model')`` in a FastAPI handler),
-    so it can be any JSON type a client sends: a string, None, a number,
-    a list, a dict, etc. A naive
+    -- it originates from a raw JSON request body (``req_body.get('model')``
+    in ``fastapi_app.py``'s ``/api/query`` handler, as of the PR that wired
+    this in), so it can be any JSON type a client sends: a string, None, a
+    number, a list, a dict, etc. A naive
     ``selected_model not in {m["id"]: m for m in models}`` dict-membership
     check raises ``TypeError: unhashable type`` if given a list or dict
     for "model" -- a real, client-reachable crash were this ever wired
@@ -290,10 +290,15 @@ def validate_and_resolve_model(
     dict lookup with it.
 
     Returns:
-        A ``(resolved_model_id, resolved_model_name)`` tuple. A future
-        caller wiring this into a request handler is responsible for
-        writing both values back into the shared request body so every
-        downstream consumer sees the validated/resolved values.
+        A ``(resolved_model_id, resolved_model_name)`` tuple. The caller
+        is responsible for writing both values back into the shared
+        request body (and/or exposing them to the client, e.g. via
+        response headers) so every downstream consumer -- and the client
+        itself -- sees the validated/resolved values rather than the
+        raw, unvalidated one. ``fastapi_app.py``'s ``/api/query`` handler
+        does both: it overwrites ``req_body['model']``/``req_body['model_name']``
+        and sets ``X-Resolved-Model``/``X-Resolved-Model-Name`` response
+        headers.
     """
     valid_models = [m for m in models if m.get("isAvailable", True)]
     valid_by_id = {m["id"]: m for m in valid_models}
