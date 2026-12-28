@@ -1,16 +1,21 @@
 """Unit tests for model_family.validate_and_resolve_model.
 
-This module is not yet wired into any /api/query handler -- these tests
-exercise validate_and_resolve_model() directly, as a standalone function.
-selected_model is expected to eventually originate from a raw JSON
-request body (e.g. req_body.get('model') in a future FastAPI handler),
-so it can be ANY JSON type a client sends: a string, None, a number, a
-list, a dict, etc. A naive
+As of this PR, this function IS wired into /api/query
+(fastapi_app.py's unified_query_processor): req_body.get('model') is
+passed straight to validate_and_resolve_model() alongside the live
+models list from model_discovery.get_models(), rather than being
+trusted as-is. selected_model originates from a raw JSON request body
+a client controls, so it can be ANY JSON type: a string, None, a
+number, a list, a dict, etc. A naive
 `selected_model not in {m["id"]: m for m in models}` dict-membership
 check raises `TypeError: unhashable type` if given a list or dict for
-"model" -- a real, client-reachable crash were this wired into a request
-handler without this guard. The non-string-input tests below lock that
-guard in from the start.
+"model" -- a real, client-reachable crash were this guard not in
+place. The non-string-input tests below lock that guard in.
+
+These tests exercise validate_and_resolve_model() directly, as a
+standalone function -- they do not import fastapi_app.py (which pulls
+in a large dependency graph not installable in every test environment)
+and do not assert on the /api/query endpoint's request/response cycle.
 """
 
 from __future__ import annotations

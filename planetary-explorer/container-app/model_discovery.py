@@ -61,15 +61,27 @@ Two paths, by design:
 
 ``get_models(credential)`` is the single entry point a caller (the
 ``/api/models`` endpoint) should use: it never raises. Any failure
-during ARM discovery degrades to the static fallback rather than
-breaking the endpoint -- a client-facing model list must always return
-*something* usable, even in a misconfigured or network-degraded
-environment. Results are cached process-wide for
-``_RESULT_CACHE_TTL_SECONDS`` -- without a cache, N concurrent
-``/api/models`` requests (the endpoint has no auth requirement unless
-``enableAuthentication``/the in-process Entra middleware is turned on)
-would each trigger their own ARM round-trip (or, in static-fallback
-mode, needlessly re-parse the same env vars every time).
+during ARM discovery degrades to the static fallback -- but ONLY when
+there is no previously-cached value at all (true cold start) -- rather
+than breaking the endpoint; a client-facing model list must always
+return *something* usable, even in a misconfigured or network-degraded
+environment. A failed *refresh* of an already-cached value does NOT
+regress to the static fallback: it keeps serving the last known good
+(usually more accurate, ARM-sourced) list rather than discarding it for
+a transient discovery hiccup -- see ``_refresh_models``. Results are
+cached process-wide for ``_RESULT_CACHE_TTL_SECONDS`` -- without a
+cache, N concurrent ``/api/models`` requests (the endpoint has no auth
+requirement unless ``enableAuthentication``/the in-process Entra
+middleware is turned on) would each trigger their own ARM round-trip
+(or, in static-fallback mode, needlessly re-parse the same env vars
+every time). The cache additionally single-flights the cold-start case
+(no cached value yet -- an ``asyncio.Lock`` ensures only the first of N
+concurrent cold callers actually performs discovery; the rest wait for
+that result rather than each firing their own request) and serves a
+stale cached value immediately once one exists, kicking off at most one
+background refresh task rather than blocking the caller (or every
+concurrent caller) on a fresh ARM round-trip for every cache-expiry
+boundary.
 
 Each returned model dict has the shape
 ``{"id": str, "modelName": str, "isAvailable": bool, "isDefault": bool,
@@ -149,16 +161,35 @@ _RESULT_CACHE_TTL_SECONDS = 45.0
 # fails outright, and silently becoming "the default" when the
 # configured default name is stale is worse than a chat model simply
 # being unavailable.
+#
+# Deliberately broad/generic substrings ("realtime", "transcribe",
+# "audio"), NOT "gpt-realtime"/"gpt-transcribe"/"gpt-audio" -- a
+# "gpt-"-prefixed check misses real Azure OpenAI model names like
+# "gpt-4o-realtime-preview" and "gpt-4o-mini-transcribe"/
+# "gpt-4o-transcribe", which don't have "gpt-" immediately before the
+# capability word. No current gpt-5.x/gpt-6.x/o-series chat/reasoning
+# model name contains any of these substrings, so broadening doesn't
+# risk excluding a real chat model.
+#
+# NOTE: ARM's deployment resource also exposes ``properties.capabilities``
+# as a string map per the Cognitive Services REST spec, which could in
+# principle serve as a positive "is this chat-capable" signal instead of
+# (or alongside) this deny-list. Deliberately NOT implemented here --
+# the actual key names/values in that map haven't been confirmed against
+# a live account, and guessing at an unconfirmed schema would risk
+# silently breaking discovery (e.g. treating every deployment as
+# non-chat-capable if the expected key is simply named differently).
+# Left as a documented possible improvement for whoever can verify it
+# against a real deployment.
 _NON_CHAT_MODEL_NAME_SUBSTRINGS = (
     "embedding",
     "whisper",
     "tts",
     "dall-e",
     "gpt-image",
-    "gpt-realtime",
-    "gpt-audio",
-    "gpt-transcribe",
-    "gpt-live-transcribe",
+    "realtime",
+    "audio",
+    "transcribe",
     "sora",
     "computer-use",
     "text-moderation",
@@ -195,8 +226,17 @@ def static_fallback_models() -> List[Dict[str, Any]]:
     same ``_is_chat_capable_model_name`` check ``discover_models_via_arm``
     uses, for the same reason (never offer an embeddings deployment as a
     selectable chat model, never let it become "the default").
+
+    The configured-default comparison (``AZURE_OPENAI_DEPLOYMENT_NAME``
+    against each discovered name) is case-insensitive -- Azure resource/
+    deployment names aren't guaranteed to round-trip through every
+    config surface (env var, bicep param, CLI arg) with identical casing
+    preserved, and a case mismatch here must not silently produce a
+    models list with no ``isDefault`` entry at all for an otherwise
+    correctly-configured deployment.
     """
     primary = os.getenv("AZURE_OPENAI_DEPLOYMENT_NAME", "gpt-5")
+    primary_lc = primary.lower()
     available_raw = os.getenv("AZURE_OPENAI_AVAILABLE_MODELS", "")
     available_names = [
         n.strip() for n in available_raw.split(",") if n.strip() and _is_chat_capable_model_name(n.strip())
@@ -206,7 +246,7 @@ def static_fallback_models() -> List[Dict[str, Any]]:
         models: List[Dict[str, Any]] = []
         default_assigned = False
         for name in available_names:
-            is_default = name == primary
+            is_default = name.lower() == primary_lc
             default_assigned = default_assigned or is_default
             models.append(
                 {
@@ -250,8 +290,12 @@ def _parse_arm_deployments_page(payload: Dict[str, Any], default_deployment: str
     ``default_deployment`` reassignment across pages is handled by the
     caller (``discover_models_via_arm``), not here -- this function only
     ever sees one page at a time and can't know whether a later page
-    contains the actual configured default.
+    contains the actual configured default. The comparison against
+    ``default_deployment`` is case-insensitive for the same reason as
+    ``static_fallback_models()``'s equivalent check -- see that
+    docstring.
     """
+    default_deployment_lc = (default_deployment or "").lower()
     models: List[Dict[str, Any]] = []
     for item in payload.get("value", []) or []:
         name = item.get("name")
@@ -269,7 +313,7 @@ def _parse_arm_deployments_page(payload: Dict[str, Any], default_deployment: str
                 "id": name,
                 "modelName": model_name,
                 "isAvailable": is_available,
-                "isDefault": name == default_deployment,
+                "isDefault": name.lower() == default_deployment_lc,
                 "source": "arm",
             }
         )
@@ -328,18 +372,61 @@ async def discover_models_via_arm(credential: Any) -> Optional[List[Dict[str, An
     headers = {"Authorization": f"Bearer {token.token}"}
     params: Optional[Dict[str, str]] = {"api-version": _ARM_DEPLOYMENTS_API_VERSION}
 
+    arm_endpoint_parsed = httpx.URL(cloud_cfg.arm_endpoint)
     default_deployment = os.getenv("AZURE_OPENAI_DEPLOYMENT_NAME", "gpt-5")
     all_models: List[Dict[str, Any]] = []
     next_url: Optional[str] = url
+    pages_fetched = 0
 
     try:
         async with httpx.AsyncClient(timeout=_ARM_REQUEST_TIMEOUT_SECONDS) as client:
-            for _ in range(_MAX_ARM_PAGES):
-                if next_url is None:
-                    break
+            while next_url is not None:
+                if pages_fetched >= _MAX_ARM_PAGES:
+                    # Exceeded the pagination safety cap without ever
+                    # seeing a null nextLink -- treat as "couldn't
+                    # complete discovery" (None), NOT as "here is the
+                    # partial list gathered so far". Returning a partial
+                    # list here would silently omit real deployments
+                    # (indistinguishable from an account that genuinely
+                    # only has that many), and -- since this loop would
+                    # otherwise just stop accumulating mid-stream -- could
+                    # leave default-reassignment operating on an
+                    # incomplete/misleading view of what's actually
+                    # deployed.
+                    logger.warning(
+                        "[MODEL-DISCOVERY] ARM pagination exceeded %d pages without "
+                        "reaching the end of the list -- aborting discovery (treating "
+                        "as unavailable rather than returning a partial, inaccurate list)",
+                        _MAX_ARM_PAGES,
+                    )
+                    return None
+
+                # Validate nextLink's scheme+host before ever attaching
+                # the bearer token to it. ARM's own response controls
+                # this value -- if a compromised/misbehaving proxy, cache
+                # poisoning, or a future ARM bug ever returned a nextLink
+                # pointing somewhere else, blindly following it would
+                # exfiltrate the token to that host. Only ever follow a
+                # same-host, https nextLink; anything else aborts
+                # discovery (None) rather than silently dropping just the
+                # token header (which could look like a working-but-
+                # authless request and mask the problem) or silently
+                # ignoring the extra pages (which reintroduces the
+                # truncation this pagination support exists to fix).
+                next_url_parsed = httpx.URL(next_url)
+                if next_url_parsed.scheme != "https" or next_url_parsed.host != arm_endpoint_parsed.host:
+                    logger.warning(
+                        "[MODEL-DISCOVERY] ARM nextLink failed scheme/host validation "
+                        "(scheme=%r host=%r, expected https + %r) -- aborting discovery "
+                        "rather than following it with the bearer token",
+                        next_url_parsed.scheme, next_url_parsed.host, arm_endpoint_parsed.host,
+                    )
+                    return None
+
                 response = await client.get(next_url, headers=headers, params=params)
                 response.raise_for_status()
                 payload = response.json()
+                pages_fetched += 1
 
                 if not isinstance(payload, dict) or not isinstance(payload.get("value"), list):
                     logger.warning(
@@ -377,6 +464,68 @@ async def discover_models_via_arm(credential: Any) -> Optional[List[Dict[str, An
 
 _cached_models: Optional[List[Dict[str, Any]]] = None
 _cache_expires_at: float = 0.0
+# Guards the cold-start path only (no cached value exists yet): ensures
+# that N concurrent callers arriving before the first discovery
+# completes all share its result instead of each firing their own ARM
+# request / re-deriving the static fallback. Not used on the warm path
+# (cache populated, possibly stale) -- see get_models().
+_cold_start_lock = asyncio.Lock()
+# At most one in-flight background refresh task at a time, for the
+# stale-cache path (see get_models()). Tracked so concurrent callers
+# hitting an expired-but-present cache don't each schedule their own
+# redundant refresh.
+_refresh_task: Optional["asyncio.Task[List[Dict[str, Any]]]"] = None
+
+
+async def _refresh_models(credential: Any) -> List[Dict[str, Any]]:
+    """Perform discovery (or fall back to static) and update the
+    process-wide cache. Shared by both the cold-start and
+    background-refresh paths in ``get_models()``.
+
+    A failed refresh (``discover_models_via_arm`` returns ``None`` --
+    couldn't complete discovery this time) does NOT discard an already-
+    cached good list in favor of the static fallback: a previously
+    successful ARM result is more accurate than the static list (it
+    reflects real deployment names/availability, not just configured
+    env vars), so a transient ARM hiccup shouldn't make ``/api/models``
+    regress to worse data for a full TTL window just because the most
+    recent refresh attempt happened to fail. The static fallback is only
+    ever used when there is no prior cached value at all (true cold
+    start with no history to fall back on).
+    """
+    global _cached_models, _cache_expires_at
+    try:
+        live = await discover_models_via_arm(credential)
+    except Exception as exc:  # pragma: no cover - defensive; discover_models_via_arm already catches its own errors
+        logger.warning("[MODEL-DISCOVERY] unexpected error during ARM discovery: %s", exc)
+        live = None
+
+    if live is not None:
+        result = live
+    elif _cached_models is not None:
+        # debug, not info/warning: in any environment where ARM discovery
+        # isn't configured at all (e.g. a bring-your-own-OpenAI deployment
+        # with no AZURE_SUBSCRIPTION_ID/AZURE_RESOURCE_GROUP/
+        # AZURE_OPENAI_ACCOUNT_NAME -- a normal, supported configuration,
+        # not a failure), discover_models_via_arm returns None on every
+        # single refresh by design, so this branch would otherwise log at
+        # a visible level on every TTL expiry forever in a perfectly
+        # healthy deployment. discover_models_via_arm already logs its own
+        # specific reason (missing config / token failure / network error
+        # / bad response) at info/warning -- this message only adds
+        # context about the caching decision made as a result, which is
+        # only interesting when actively debugging the cache itself.
+        logger.debug(
+            "[MODEL-DISCOVERY] refresh failed -- keeping last known good "
+            "models list instead of regressing to the static fallback"
+        )
+        result = _cached_models
+    else:
+        result = static_fallback_models()
+
+    _cached_models = result
+    _cache_expires_at = time.monotonic() + _RESULT_CACHE_TTL_SECONDS
+    return result
 
 
 async def get_models(credential: Any = None) -> List[Dict[str, Any]]:
@@ -384,40 +533,83 @@ async def get_models(credential: Any = None) -> List[Dict[str, Any]]:
     fallback, cached process-wide for ``_RESULT_CACHE_TTL_SECONDS``.
     Never raises.
 
+    Two distinct concurrency behaviors, by design:
+
+    - Cold start (no cached value exists yet): single-flighted via
+      ``_cold_start_lock``. Without this, N concurrent callers arriving
+      before the first discovery completes would each independently
+      call ``discover_models_via_arm``/hit ARM -- reproduced during
+      review (20 concurrent cold-cache requests made 20 ARM calls).
+      Every caller still *waits* for the first discovery to finish
+      (this path has no cached value to serve in the meantime).
+    - Warm-but-stale (a cached value exists, but its TTL has elapsed):
+      the stale value is returned immediately without waiting, and at
+      most one background refresh task is scheduled to repopulate the
+      cache for subsequent callers -- avoids every caller paying a full
+      ARM round-trip latency hit at each TTL boundary. NOTE this is NOT
+      bounded to "at most one extra refresh cycle old": because a
+      failed refresh keeps the last known good list rather than falling
+      back to static (see ``_refresh_models``), if ARM discovery stays
+      broken/unreachable indefinitely, the same stale list keeps being
+      served indefinitely -- including a deployment that has since been
+      deleted or renamed, which would incorrectly stay selectable via
+      ``model_family.validate_and_resolve_model`` until ARM becomes
+      reachable again. This is an accepted tradeoff (stale-but-plausible
+      beats flapping to the static fallback on every transient ARM
+      hiccup) but is NOT self-healing on its own within any particular
+      bound -- there is currently no separate staleness ceiling that
+      forces a fall-through to the static list after N consecutive
+      failed refreshes. Flagged as a possible follow-up rather than
+      implemented here, since picking a sensible N requires judgment
+      about how long a real ARM outage should be tolerated before
+      preferring a known-safe static list over an increasingly-stale
+      live one -- a tradeoff this PR's reviewer should weigh in on
+      rather than have silently decided for them.
+
     Args:
         credential: An azure-identity credential to use for ARM
             discovery, or ``None`` to go straight to the static
             fallback (e.g. when managed identity isn't configured in
             this environment).
     """
-    global _cached_models, _cache_expires_at
+    global _refresh_task
 
     now = time.monotonic()
-    if _cached_models is not None and now < _cache_expires_at:
+    if _cached_models is not None:
+        if now < _cache_expires_at:
+            return _cached_models
+        # Stale but present -- serve it now, refresh in the background.
+        # No `await` between the done-check and the reassignment below,
+        # so this can't race with another concurrent call on the same
+        # event loop (Python coroutines only yield at an `await`).
+        if _refresh_task is None or _refresh_task.done():
+            _refresh_task = asyncio.ensure_future(_refresh_models(credential))
         return _cached_models
 
-    try:
-        live = await discover_models_via_arm(credential)
-    except Exception as exc:  # pragma: no cover - defensive; discover_models_via_arm already catches its own errors
-        logger.warning("[MODEL-DISCOVERY] unexpected error during ARM discovery: %s", exc)
-        live = None
-
-    result = live if live is not None else static_fallback_models()
-    _cached_models = result
-    _cache_expires_at = now + _RESULT_CACHE_TTL_SECONDS
-    return result
+    # Cold start: no cached value at all yet. Single-flight via the
+    # lock -- the first caller performs discovery; any callers already
+    # waiting on the lock re-check the cache once they acquire it (it
+    # may have just been populated by whoever got there first) before
+    # ever considering a discovery call of their own.
+    async with _cold_start_lock:
+        now = time.monotonic()
+        if _cached_models is not None and now < _cache_expires_at:
+            return _cached_models
+        return await _refresh_models(credential)
 
 
 def _reset_cache_for_testing() -> None:
-    """Clear the process-wide ``get_models`` cache.
+    """Clear the process-wide ``get_models`` cache (and any in-flight
+    background refresh tracking).
 
     Test-only: each ``get_models`` test needs a clean cache state since
     the cache is deliberately module-global (not per-request) in
     production. Not used by any non-test code.
     """
-    global _cached_models, _cache_expires_at
+    global _cached_models, _cache_expires_at, _refresh_task
     _cached_models = None
     _cache_expires_at = 0.0
+    _refresh_task = None
 
 
 _arm_credential_cache: Any = None

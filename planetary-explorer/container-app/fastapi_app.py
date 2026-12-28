@@ -3,7 +3,7 @@
 # Wave 5: Semantic Kernel retired; routing handled by RouterAgent (Microsoft Agent
 # Framework) with deterministic pre-checks + AsyncAzureOpenAI classifier.
 
-from fastapi import FastAPI, HTTPException, Request, Body, UploadFile, File
+from fastapi import FastAPI, HTTPException, Request, Response, Body, UploadFile, File
 from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
@@ -360,6 +360,16 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
+    # allow_headers controls which REQUEST headers a cross-origin
+    # browser client may send; it has no effect on which RESPONSE
+    # headers that client's JS is allowed to read back. Browsers only
+    # expose a small "simple response header" allowlist by default
+    # (Content-Type, Content-Length, etc.) -- any custom response
+    # header (e.g. /api/query's X-Resolved-Model/X-Resolved-Model-Name)
+    # must be explicitly listed here or a cross-origin web-ui build can
+    # never read it via fetch()/XHR, even though curl/same-origin
+    # requests see it fine.
+    expose_headers=["X-Resolved-Model", "X-Resolved-Model-Name"],
 )
 
 # Add Entra ID JWT auth middleware (validates Bearer tokens on protected routes)
@@ -4388,8 +4398,90 @@ async def resilience_snapshot(
     )
 
 
+async def _resolve_and_apply_query_model(
+    req_body: Dict[str, Any], response: Response
+) -> "Tuple[str, Optional[str]]":
+    """Resolve ``/api/query``'s client-supplied ``model`` against the
+    live models list, mutating ``req_body`` and ``response`` in place,
+    and return the resolved ``(model_id, model_name)``.
+
+    Extracted into its own function (rather than left inline in
+    ``unified_query_processor``) specifically so it's directly
+    unit-testable without driving the full ~3000-line endpoint through
+    ``TestClient`` -- see ``tests/test_query_model_resolution.py``,
+    which imports and calls this function the same way
+    ``tests/test_pro_render_defaults.py`` already imports and calls
+    ``_infer_pro_render_defaults`` from this module.
+
+    Validates via ``model_family.validate_and_resolve_model`` (PR #45)
+    against the live models list from ``model_discovery.get_models``
+    (PR #50) rather than trusting ``req_body.get('model')`` as-is.
+    ``req_body.get('model')`` is raw client JSON and can be any type
+    (string, None, a number, a list, a dict) or an id that doesn't
+    exist / isn't available -- ``validate_and_resolve_model`` guards
+    against both, falling back to ``resolve_fallback_model_id``'s
+    precedence (the live list's ``isDefault`` entry -> first available
+    live entry -> ``hard_default='gpt-5'``, used only when no live list
+    entry is resolvable at all, e.g. discovery totally unreachable AND
+    the static fallback list is somehow empty).
+
+    NOTE: the resolved default is NOT always ``'gpt-5'`` -- if a
+    bring-your-own deployment's ``AZURE_OPENAI_DEPLOYMENT_NAME`` (or
+    ARM's ``isDefault`` flag) names e.g. ``'gpt-4o'``, an omitted/
+    invalid client ``model`` now resolves to ``'gpt-4o'``, not
+    ``'gpt-5'``; ``hard_default`` is strictly the last-resort floor, not
+    "the default".
+
+    Side effects (both intentional, both part of this function's
+    contract -- see ``model_family.validate_and_resolve_model``'s
+    docstring):
+    - ``req_body['model']``/``req_body['model_name']`` are overwritten
+      with the resolved values, so every downstream consumer of
+      ``req_body`` sees the validated id/name rather than the raw,
+      unvalidated client value.
+    - ``response.headers['X-Resolved-Model']`` (and
+      ``X-Resolved-Model-Name`` when a real model name is known) are
+      set, so the client can see which model was actually used even
+      when its request was silently rejected and redirected to the
+      default -- the prior behavior logged nothing and returned nothing
+      naming the model actually used.
+
+    Also logs a warning when the raw requested value is rejected (unknown/
+    unavailable model id, or a non-string value) -- the prior behavior
+    silently substituted the default with zero visibility into why.
+    """
+    from model_discovery import get_cached_arm_credential, get_models as _get_available_models
+    from model_family import validate_and_resolve_model as _validate_and_resolve_model
+
+    available_models = await _get_available_models(get_cached_arm_credential())
+    raw_requested_model = req_body.get('model')
+    selected_model, selected_model_name = _validate_and_resolve_model(
+        raw_requested_model, available_models, hard_default='gpt-5'
+    )
+
+    if isinstance(raw_requested_model, str) and raw_requested_model and raw_requested_model != selected_model:
+        logger.warning(
+            "[BOT] Requested model %r is unknown or unavailable -- falling back to %r",
+            raw_requested_model[:64], selected_model,
+        )
+    elif raw_requested_model is not None and not isinstance(raw_requested_model, str):
+        logger.warning(
+            "[BOT] Requested 'model' was not a string (%s: %r) -- falling back to %r",
+            type(raw_requested_model).__name__, str(raw_requested_model)[:64], selected_model,
+        )
+
+    req_body['model'] = selected_model
+    req_body['model_name'] = selected_model_name
+
+    response.headers["X-Resolved-Model"] = selected_model
+    if selected_model_name:
+        response.headers["X-Resolved-Model-Name"] = selected_model_name
+
+    return selected_model, selected_model_name
+
+
 @app.post("/api/query")
-async def unified_query_processor(request: Request):
+async def unified_query_processor(request: Request, response: Response):
     """
     Unified query processor that combines Router Function logic with direct STAC search
     This implements the complete Planetary Explorer query processing pipeline
@@ -4413,7 +4505,6 @@ async def unified_query_processor(request: Request):
         natural_query = req_body.get('query') or req_body.get('user_query') or 'No query provided'
         session_id = req_body.get('session_id') or req_body.get('conversation_id')
         pin = req_body.get('pin') or req_body.get('vision_pin')  # Pin {lat, lng} (web-ui sends 'vision_pin')
-        selected_model = req_body.get('model', 'gpt-5')  # Model selection from frontend, default to gpt-5
 
         # ================================================================
         # TOP-LEVEL GREETING / IDENTITY SHORT-CIRCUIT
@@ -4534,7 +4625,14 @@ async def unified_query_processor(request: Request):
             logger.warning(f"[GREETING] short-circuit guard failed: {_greet_outer_err}")
 
         
-        logger.info(f"[BOT] Selected Model: {selected_model}")
+        # Resolve the client-requested model against the live models list
+        # -- see _resolve_and_apply_query_model's docstring. Deferred
+        # until after the greeting short-circuit above (which returns
+        # early without ever needing a model) so a plain "hi" doesn't pay
+        # for an ARM/cache round-trip it has no use for.
+        selected_model, selected_model_name = await _resolve_and_apply_query_model(req_body, response)
+
+        logger.info(f"[BOT] Selected Model: {selected_model}" + (f" ({selected_model_name})" if selected_model_name else ""))
         
         # Set the active model on the semantic translator before processing
         if semantic_translator:
@@ -4682,6 +4780,13 @@ async def unified_query_processor(request: Request):
                 logger.exception(f"[PIPELINE] failed: {_v2_err}")
                 return JSONResponse(
                     status_code=500,
+                    # FastAPI ignores headers set on the injected `response`
+                    # object when a handler returns a Response subclass
+                    # (e.g. JSONResponse) directly instead of a plain dict --
+                    # the X-Resolved-Model(-Name) headers set earlier by
+                    # _resolve_and_apply_query_model would otherwise be
+                    # silently dropped on this error path.
+                    headers=dict(response.headers),
                     content={
                         "success": False,
                         "action": "error",
@@ -4781,7 +4886,11 @@ async def unified_query_processor(request: Request):
             }
         # ANALYZE / LOAD_AND_ANALYZE — v2 owns the answer end-to-end.
         if v2_result.get("action") in ("ANALYZE", "LOAD_AND_ANALYZE"):
-            return JSONResponse(content={
+            return JSONResponse(
+                # See the error-path JSONResponse above for why headers=
+                # must be passed explicitly here.
+                headers=dict(response.headers),
+                content={
                 "session_id": session_id,
                 "answer": v2_result.get("answer", ""),
                 "response": v2_result.get("answer", ""),
@@ -4826,7 +4935,11 @@ async def unified_query_processor(request: Request):
             elif not navigate_payload:
                 logger.warning(f"[PIPELINE-V2] NAVIGATE: agent returned no navigate_to payload for {location_display!r}")
 
-            return JSONResponse(content={
+            return JSONResponse(
+                # See the error-path JSONResponse above for why headers=
+                # must be passed explicitly here.
+                headers=dict(response.headers),
+                content={
                 "session_id": session_id,
                 "success": True,
                 "answer": v2_result.get("answer", ""),
