@@ -6,11 +6,12 @@ import ModelSelector from '../ModelSelector';
 // ModelSelector now sources its live model list from GET /api/models
 // (model_discovery.py, PR #50/#51) instead of inferring a single
 // hardcoded 'gpt-5' entry's availability from /api/health. These tests
-// exercise that wiring: localStorage persistence, falling back to the
-// server's declared default when the saved/current selection isn't in
-// the live list, tolerating a failed fetch, and respecting
-// isAvailable=false (never selectable, never auto-selected as the
-// fallback).
+// exercise that wiring: falling back to the server's declared default
+// when the current selection either isn't in the live list at all, or
+// is present but isAvailable=false (e.g. still provisioning); tolerating
+// a failed fetch; and respecting isAvailable=false (never directly
+// selectable by clicking it, never chosen as the fallback target
+// itself).
 
 vi.mock('../../services/authHelper', () => ({
   authenticatedFetch: vi.fn(),
@@ -107,6 +108,37 @@ describe('ModelSelector', () => {
       expect(onModelChange).toHaveBeenCalledWith('gpt-4o-mini');
     });
     expect(onModelChange).not.toHaveBeenCalledWith('provisioning-model');
+  });
+
+  it('falls back when the current selection is present in the live list but isAvailable=false', async () => {
+    // The selection existing in the list at all isn't sufficient --
+    // if it's merely temporarily unavailable (e.g. still provisioning),
+    // the UI must not keep showing it as the checked/selected entry
+    // while every real /api/query submission would silently resolve to
+    // a different model server-side (validate_and_resolve_model also
+    // filters to isAvailable before matching). UI state and actual
+    // request behavior must agree.
+    const onModelChange = vi.fn();
+
+    mockedFetch.mockResolvedValueOnce(
+      jsonResponse({
+        models: [
+          { id: 'my-deployment', modelName: 'gpt-5.1', isAvailable: false, isDefault: false, source: 'arm' },
+          { id: 'gpt-4o-mini', modelName: 'gpt-4o-mini', isAvailable: true, isDefault: true, source: 'arm' },
+        ],
+      })
+    );
+
+    render(<ModelSelector selectedModel="my-deployment" onModelChange={onModelChange} />);
+    fireEvent.click(screen.getByText('Models'));
+
+    await waitFor(() => {
+      expect(onModelChange).toHaveBeenCalledWith('gpt-4o-mini');
+    });
+    await waitFor(() => {
+      expect(screen.getByText('GPT-4o Mini').closest('li')).toHaveClass('selected');
+    });
+    expect(screen.getByText('GPT-5.1').closest('li')).not.toHaveClass('selected');
   });
 
   it('keeps showing the default list when the fetch fails, instead of clearing to empty', async () => {

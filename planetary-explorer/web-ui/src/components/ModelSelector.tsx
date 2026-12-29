@@ -136,17 +136,24 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({ onModelChange, selectedMo
         }
         setModels(options);
 
-        // If the user's currently-selected model (restored from
-        // localStorage, or the initial default) isn't in the live list
-        // at all, fall back to the same precedence as
-        // model_family.resolve_fallback_model_id server-side: the
-        // isAvailable entry marked isDefault, else the first isAvailable
-        // entry, else (only if literally nothing is available) the
-        // first entry regardless. Filtering by isAvailable BEFORE
-        // picking is required -- `options.find(isDefault) || options[0]`
-        // would ignore availability entirely and could select/auto-
-        // fall-back-to a deployment that's still provisioning, which the
-        // server would never do.
+        // Fall back (same precedence as model_family.resolve_fallback_
+        // model_id server-side: the isAvailable entry marked isDefault,
+        // else the first isAvailable entry, else -- only if literally
+        // nothing is available -- the first entry regardless) whenever
+        // the current selection either isn't in the live list at all, OR
+        // is present but isAvailable=false. The isAvailable=false case
+        // matters just as much as "missing": validate_and_resolve_model
+        // server-side also filters to isAvailable models before ever
+        // considering a match, so a selection that's merely temporarily
+        // unavailable (e.g. still provisioning) would otherwise show as
+        // "selected"/checked in this dropdown while every actual
+        // /api/query submission silently resolves to a different model
+        // -- UI state and real behavior would disagree. Filtering by
+        // isAvailable BEFORE picking the fallback itself is also
+        // required -- `options.find(isDefault) || options[0]` would
+        // ignore availability entirely and could select/auto-fall-back-
+        // to a deployment that's still provisioning, which the server
+        // would never do.
         //
         // Reads currentModelRef.current (NOT the `currentModel` state
         // variable closed over by this effect, which only depends on
@@ -162,7 +169,8 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({ onModelChange, selectedMo
         // called, so reading a variable it assigns on the very next
         // line is a race.
         const prevModel = currentModelRef.current;
-        if (!options.some((m) => m.id === prevModel)) {
+        const prevEntry = options.find((m) => m.id === prevModel);
+        if (!prevEntry || !prevEntry.isAvailable) {
           const available = options.filter((m) => m.isAvailable);
           const serverDefault =
             available.find((m) => m.isDefault) || available[0] || options[0];
@@ -206,9 +214,13 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({ onModelChange, selectedMo
   }, [currentModel]);
 
   // NOTE: no separate "load from localStorage on mount" effect here --
-  // the fetchAvailableModels effect above already restores a saved
-  // selection correctly once the live list has loaded, by keeping
-  // `currentModel` as-is whenever it's present in that list.
+  // restoring a saved selection is the CALLER's responsibility: the
+  // caller (App.tsx) reads localStorage itself and passes the result in
+  // via the `selectedModel` prop, which seeds `currentModel`'s initial
+  // state above. This component only ever adjusts `currentModel` away
+  // from that prop value when the fetchAvailableModels effect finds the
+  // selection isn't present/available in the live list, falling back to
+  // the server's declared default in that case.
 
   const handleModelSelect = (modelId: string) => {
     const model = models.find(m => m.id === modelId);
