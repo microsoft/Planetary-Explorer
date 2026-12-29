@@ -152,6 +152,8 @@ function App() {
             stacMode={stacMode}
             onStacModeChange={handleStacModeChange}
             proEnabled={features.mpcPro}
+            selectedModel={selectedModel}
+            onModelChange={handleModelChange}
           />
         ) : (
           <>

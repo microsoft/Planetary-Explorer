@@ -77,12 +77,36 @@ describe('ModelSelector', () => {
       expect(onModelChange).toHaveBeenCalledWith('gpt-4o');
     });
     expect(localStorage.getItem('planetaryexplorer-model')).toBe('gpt-4o');
-    // Locks in the purity fix: the fallback decision/call must happen
-    // exactly once, not inside a setState functional updater (which
-    // React may invoke more than once, e.g. under StrictMode, and which
-    // in practice did not even run synchronously enough for a prior,
-    // broken version of this logic to read its own result).
+    // The fallback decision must be made exactly once per fetch, not
+    // inside a setState functional updater (React may invoke updaters
+    // more than once, e.g. under StrictMode).
     expect(onModelChange).toHaveBeenCalledTimes(1);
+  });
+
+  it('skips an unavailable isDefault entry when falling back, same precedence as the server', async () => {
+    // model_family.resolve_fallback_model_id never returns a deployment
+    // that's isAvailable=false, even if it's marked isDefault (e.g.
+    // still provisioning) -- the client-side fallback must match that
+    // precedence exactly, not just prefer isDefault regardless of
+    // availability.
+    localStorage.setItem('planetaryexplorer-model', 'retired-deployment');
+    const onModelChange = vi.fn();
+
+    mockedFetch.mockResolvedValueOnce(
+      jsonResponse({
+        models: [
+          { id: 'provisioning-model', modelName: 'gpt-5.1', isAvailable: false, isDefault: true, source: 'arm' },
+          { id: 'gpt-4o-mini', modelName: 'gpt-4o-mini', isAvailable: true, isDefault: false, source: 'arm' },
+        ],
+      })
+    );
+
+    render(<ModelSelector selectedModel="retired-deployment" onModelChange={onModelChange} />);
+
+    await waitFor(() => {
+      expect(onModelChange).toHaveBeenCalledWith('gpt-4o-mini');
+    });
+    expect(onModelChange).not.toHaveBeenCalledWith('provisioning-model');
   });
 
   it('keeps showing the default list when the fetch fails, instead of clearing to empty', async () => {

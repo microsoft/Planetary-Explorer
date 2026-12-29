@@ -138,11 +138,15 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({ onModelChange, selectedMo
 
         // If the user's currently-selected model (restored from
         // localStorage, or the initial default) isn't in the live list
-        // at all, fall back to whichever entry the server marked
-        // isDefault -- mirrors model_family.resolve_fallback_model_id's
-        // precedence server-side, so the UI's idea of "the default"
-        // doesn't drift from what /api/query will actually resolve to
-        // if this same id is submitted.
+        // at all, fall back to the same precedence as
+        // model_family.resolve_fallback_model_id server-side: the
+        // isAvailable entry marked isDefault, else the first isAvailable
+        // entry, else (only if literally nothing is available) the
+        // first entry regardless. Filtering by isAvailable BEFORE
+        // picking is required -- `options.find(isDefault) || options[0]`
+        // would ignore availability entirely and could select/auto-
+        // fall-back-to a deployment that's still provisioning, which the
+        // server would never do.
         //
         // Reads currentModelRef.current (NOT the `currentModel` state
         // variable closed over by this effect, which only depends on
@@ -150,23 +154,18 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({ onModelChange, selectedMo
         // render) and decides the fallback synchronously, calling
         // setCurrentModel with a plain value and onModelChange
         // immediately after -- deliberately NOT inside a setState
-        // functional updater. An earlier version of this logic put both
-        // the fallback computation and the onModelChange(...) call
-        // inside `setCurrentModel((prev) => { ...; onModelChange?.(id);
-        // return id; })`, which has two independent problems: (1) React
-        // requires updater functions to be pure (no side effects) and
-        // may invoke them more than once (React 18 StrictMode
-        // deliberately double-invokes updaters in development to catch
-        // exactly this), which would fire onModelChange twice for one
-        // real fallback; and (2) more fundamentally, the updater
-        // function's body does not execute synchronously when
-        // setCurrentModel(updater) is called -- reading a variable
-        // assigned inside the updater on the very next line is a race
-        // that is not guaranteed to have run yet, which is what broke
-        // this exact fallback path in testing.
+        // functional updater, since React requires updater functions to
+        // be pure (no side effects) and may invoke them more than once
+        // (React 18 StrictMode deliberately double-invokes updaters in
+        // development to catch exactly this), and the updater's body
+        // isn't guaranteed to run synchronously when setCurrentModel is
+        // called, so reading a variable it assigns on the very next
+        // line is a race.
         const prevModel = currentModelRef.current;
         if (!options.some((m) => m.id === prevModel)) {
-          const serverDefault = options.find((m) => m.isDefault) || options[0];
+          const available = options.filter((m) => m.isAvailable);
+          const serverDefault =
+            available.find((m) => m.isDefault) || available[0] || options[0];
           currentModelRef.current = serverDefault.id;
           setCurrentModel(serverDefault.id);
           onModelChange?.(serverDefault.id);
@@ -207,14 +206,9 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({ onModelChange, selectedMo
   }, [currentModel]);
 
   // NOTE: no separate "load from localStorage on mount" effect here --
-  // the fetchAvailableModels effect above already handles restoring a
-  // saved selection correctly once the live list has loaded (keeping
-  // `currentModel` as-is if it's present in that list). A prior version
-  // of this effect ran once on mount with an empty dependency array and
-  // checked the saved id against `models` as captured in that mount's
-  // closure -- at that point `models` was still `DEFAULT_MODELS` (the
-  // live fetch hadn't resolved yet), so it could never actually restore
-  // a saved selection that wasn't already in the hardcoded default list.
+  // the fetchAvailableModels effect above already restores a saved
+  // selection correctly once the live list has loaded, by keeping
+  // `currentModel` as-is whenever it's present in that list.
 
   const handleModelSelect = (modelId: string) => {
     const model = models.find(m => m.id === modelId);
