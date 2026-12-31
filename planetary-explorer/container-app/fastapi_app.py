@@ -347,17 +347,55 @@ logger = logging.getLogger(__name__)
 
 # Initialize FastAPI app
 app = FastAPI(title="Planetary Explorer API", version="1.0.0")
-
 # Configure CORS origins from environment variable
 cors_origins_str = os.environ.get("CORS_ORIGINS", "*")
-cors_origins = [origin.strip() for origin in cors_origins_str.split(",")] if cors_origins_str != "*" else ["*"]
-logger.info(f"[LOCK] CORS configured for origins: {cors_origins}")
+cors_origins = (
+    [origin.strip() for origin in cors_origins_str.split(",") if origin.strip()]
+    if cors_origins_str != "*"
+    else ["*"]
+)
+if not cors_origins:
+    # CORS_ORIGINS was set to "" or "," etc -- treat as "no explicit
+    # origins configured" rather than an empty allow-list that would
+    # reject every cross-origin request silently.
+    cors_origins = ["*"]
+
+# SECURITY: never combine a wildcard/empty origin list with
+# allow_credentials=True. A wildcard origin paired with credentialed CORS
+# effectively accepts credentialed cross-origin requests from any origin,
+# which defeats the purpose of CORS for authenticated traffic. Treat
+# CORS_ORIGINS as untrusted-by-default: do not assume it has been set to
+# a safe, explicit value by the deployment.
+#
+# Our auth model does not rely on cookies (Bearer tokens carried in the
+# Authorization header; the EasyAuth-header path is separately gated and
+# off by default -- see auth_middleware.py), so credentialed CORS is not
+# actually required for the app to function. Fail safe: only enable
+# allow_credentials when EVERY configured origin is a concrete, explicit
+# value; otherwise disable it and log loudly so a misconfigured deployment
+# is visible rather than silently insecure. Checking "*" not in
+# cors_origins (rather than cors_origins != ["*"]) also catches a mixed
+# list such as a wildcard combined with an explicit origin -- a single
+# wildcard entry anywhere in the list is treated the same as a pure
+# wildcard.
+cors_allow_credentials = "*" not in cors_origins
+if not cors_allow_credentials:
+    logger.warning(
+        "[LOCK] CORS_ORIGINS includes '*' -- disabling allow_credentials "
+        "to avoid a wildcard-origin + credentials bypass. Set CORS_ORIGINS "
+        "to an explicit comma-separated allow-list of trusted origins (with "
+        "no '*' entry) to enable credentialed cross-origin requests."
+    )
+logger.info(
+    f"[LOCK] CORS configured for origins: {cors_origins} "
+    f"(allow_credentials={cors_allow_credentials})"
+)
 
 # Add CORS middleware (must be outermost — runs first on requests, last on responses)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=cors_origins,
-    allow_credentials=True,
+    allow_credentials=cors_allow_credentials,
     allow_methods=["*"],
     allow_headers=["*"],
     # allow_headers controls which REQUEST headers a cross-origin

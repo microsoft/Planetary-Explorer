@@ -68,7 +68,15 @@ function App() {
   // we don't poll or refetch.
   useEffect(() => {
     let cancelled = false;
-    fetch(`${API_BASE_URL}/api/config`, { credentials: 'include' })
+    // No credentials here: this endpoint is unauthenticated deployment
+    // metadata (feature flags only), and requesting it with
+    // `credentials: 'include'` only matters if the backend ever pairs a
+    // wildcard CORS_ORIGINS with allow_credentials=True -- which the
+    // backend now explicitly refuses to do. Sending credentials here
+    // would silently break under the correct (non-credentialed) wildcard
+    // config, since browsers reject credentialed fetches against a
+    // wildcard Access-Control-Allow-Origin.
+    fetch(`${API_BASE_URL}/api/config`)
       .then((r) => (r.ok ? r.json() : null))
       .then((data) => {
         if (cancelled || !data || !data.features) return;

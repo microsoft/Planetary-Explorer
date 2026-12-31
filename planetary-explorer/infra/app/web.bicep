@@ -249,7 +249,14 @@ resource app 'Microsoft.App/containerApps@2023-05-01' = {
             }
             {
               name: 'CORS_ORIGINS'
-              value: '*'  // Allow all origins - can be restricted to specific domains in production
+              // Prefer an explicit frontend origin when supplied; '*' is
+              // still accepted as a fallback for topologies that have not
+              // configured frontendUrl yet, but the app itself treats a
+              // wildcard origin as "disable credentialed CORS" (it will
+              // not pair allow_origins=['*'] with allow_credentials=true)
+              // so this can never be combined with credentialed CORS even
+              // if left unconfigured.
+              value: empty(frontendUrl) ? '*' : frontendUrl
             }
             {
               // MPC Pro MCP sidecar URL (internal Container Apps FQDN). Empty

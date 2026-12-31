@@ -666,6 +666,16 @@ jobs:
           CA_EXISTS: ${{ steps.discover.outputs.container_app_exists }}
           CA_NAME: ${{ steps.discover.outputs.container_app_name }}
           ENABLE_PRIVATE_ENDPOINTS: ${{ github.event.inputs.enable_private_endpoints }}
+          # Explicit override for deploy-backend.sh's CORS_ORIGINS
+          # auto-discovery -- required when the frontend's trusted
+          # origin(s) can't be auto-discovered from RESOURCE_GROUP alone
+          # (e.g. a custom domain that az webapp config hostname list
+          # doesn't yet report as Verified, or a frontend hosted outside
+          # this resource group/subscription). Set the `CORS_ORIGINS`
+          # repository or environment variable to a comma-separated list
+          # of trusted origins to use it; leave unset to rely on
+          # auto-discovery.
+          CORS_ORIGINS: ${{ vars.CORS_ORIGINS }}
         run: bash "$GITHUB_WORKSPACE/scripts/deploy-backend.sh"
 
   # Deploy Frontend (if frontend files changed, runs after backend)

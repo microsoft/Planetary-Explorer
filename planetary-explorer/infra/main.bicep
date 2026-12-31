@@ -12,6 +12,9 @@ param location string
 @description('Container image name')
 param containerImage string = ''
 
+@description('Frontend origin (e.g. https://app-xyz.azurewebsites.net) used to set the backend\'s CORS_ORIGINS. When empty, CORS_ORIGINS defaults to "*" with credentialed CORS disabled. The frontend is deployed outside this template (see web-ui/deploy-frontend.ps1 / .github/workflows/deploy.yml), so this must be supplied by the caller once that URL is known -- it is NOT auto-discovered here.')
+param frontendUrl string = ''
+
 @description('Azure OpenAI API Key')
 @secure()
 param azureOpenAiApiKey string = ''
@@ -444,6 +447,7 @@ module web './app/web.bicep' = if (!empty(containerImage)) {
     containerAppsEnvironmentName: appsEnv.outputs.name
     containerRegistryName: registry.outputs.name
     imageName: '${registry.outputs.loginServer}/${containerImage}'
+    frontendUrl: frontendUrl
     // AI Foundry / Azure OpenAI: prefer managed-identity (DefaultAzureCredential
     // in the container falls through to MI when AZURE_OPENAI_API_KEY is empty).
     // We do NOT call listKeys() on the Foundry account because many managed
