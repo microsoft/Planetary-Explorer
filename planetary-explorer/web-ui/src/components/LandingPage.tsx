@@ -19,9 +19,25 @@ interface LandingPageProps {
   /** Surfaced from /api/config.features.mpcPro. When false the toggle renders
    *  in a locked state with a "How to enable" link. */
   proEnabled?: boolean;
+  /** Currently-selected model id, lifted to App.tsx (and persisted to
+   *  localStorage there). Must be passed through to ModelSelector --
+   *  without it, ModelSelector falls back to its own internal default
+   *  on every mount of this page, silently overwriting whatever the
+   *  user had previously selected (in either this page's own dropdown
+   *  or the in-app Header's). Optional only so existing call sites that
+   *  don't care about model selection (e.g. tests) still compile. */
+  selectedModel?: string;
+  /** Called when the user picks a different model from this page's
+   *  ModelSelector. Must be forwarded to App.tsx's handleModelChange so
+   *  the selection is lifted to shared state and persisted -- otherwise
+   *  a change made here would be visually reflected (ModelSelector keeps
+   *  its own local state too) but silently lost the moment the user
+   *  navigates into the app proper, which renders a second, separately-
+   *  stateful ModelSelector instance via Header.tsx. */
+  onModelChange?: (modelId: string) => void;
 }
 
-const LandingPage: React.FC<LandingPageProps> = ({ onEnter, stacMode, onStacModeChange, proEnabled }) => {
+const LandingPage: React.FC<LandingPageProps> = ({ onEnter, stacMode, onStacModeChange, proEnabled, selectedModel, onModelChange }) => {
   const [query, setQuery] = useState('');
   const [showWelcomePopup, setShowWelcomePopup] = useState(true);
   const [isPopupVisible, setIsPopupVisible] = useState(false);
@@ -111,7 +127,7 @@ const LandingPage: React.FC<LandingPageProps> = ({ onEnter, stacMode, onStacMode
         </div>
         <div className="landing-top-right">
           <GetStartedButton onQuerySelect={(query) => onEnter('all', query)} />
-          <ModelSelector apiBaseUrl={API_BASE_URL} />
+          <ModelSelector apiBaseUrl={API_BASE_URL} selectedModel={selectedModel} onModelChange={onModelChange} />
           {stacMode && onStacModeChange && (
             <StacModeToggle mode={stacMode} onChange={onStacModeChange} proEnabled={proEnabled} />
           )}
