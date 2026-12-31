@@ -3,6 +3,7 @@
 
 import React, { useState, useRef, useEffect } from 'react';
 import { useMutation, useQuery } from '@tanstack/react-query';
+import DOMPurify from 'dompurify';
 import { apiService, Dataset, ChatMessage, MapContext } from '../services/api';
 import { enhanceMessageForMapVisualization, hasVisualizableData } from './PlanetaryExplorerMapIntegration';
 import vedaSearchService from '../services/vedaSearchService';
@@ -120,16 +121,60 @@ function extractTextFromResponse(content: any): string {
   return String(content || '');
 }
 
-function renderMessageHTML(content: string): string {
+// Exported (in addition to being used internally below) so it can be
+// unit-tested directly -- see __tests__/renderMessageHTML.test.ts.
+export function renderMessageHTML(content: string): string {
   let s = String(content || '');
+
+  // SECURITY: HTML-escape the raw text BEFORE any markdown-to-HTML
+  // transform runs below. `content` can originate from user input or
+  // from assistant-generated text, neither of which should be trusted
+  // as HTML -- without this, a literal `<script>`/`<img onerror=...>`
+  // (or any other tag) embedded in the text would pass straight through
+  // into the HTML string this function returns, which is rendered via
+  // `dangerouslySetInnerHTML` below. None of the markdown syntax this
+  // function recognizes (`#`, `*`, `` ` ``, `[]`, `()`, digits, `-`,
+  // `•`) contains the characters escaped here, so escaping first does
+  // not interfere with any of the transforms that follow -- they still
+  // match and wrap the (now-escaped) text in trusted tags we generate
+  // ourselves.
+  const escapeHtml = (text: string): string =>
+    text
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  s = escapeHtml(s);
+
   // Remove/soften preview lines; we'll show imagery on the map
   s = s.replace(/^\s*Preview:\s*.*$/gmi, '(shown on map)');
   // Strip markdown image syntax ![alt](url) entirely
   s = s.replace(/!\[[^\]]*\]\((https?:[^)]+)\)/g, '(shown on map)');
   // Convert [text](url) to link
   s = s.replace(/\[([^\]]+)\]\((https?:[^)]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>');
-  // Autolink plain URLs
-  s = s.replace(/(https?:\/\/[\w\-._~:?#\[\]@!$&'()*+,;=%/]+)(?![^<]*>)/g, '<a href="$1" target="_blank" rel="noopener">$1</a>');
+  // Autolink plain URLs. The repeated group uses negative lookaheads to
+  // stop BEFORE consuming:
+  //   (a) an HTML entity reference (&quot; &lt; &gt; &#39;) produced by
+  //       the escaping pass above -- the naive character class
+  //       previously used here includes `&`, letters, and `;`, so an
+  //       entity like `&quot;` immediately after a URL (e.g. a quoted
+  //       URL in the source text) would get silently swallowed into the
+  //       link text/href, corrupting the URL and/or widening the link
+  //       past the closing quote.
+  //   (b) a run of 2+ literal `*` characters -- the char class includes
+  //       `*` (a valid RFC 3986 sub-delim, rare but legal in a real
+  //       URL), but without this guard a bold-wrapped URL like
+  //       `**https://example.com**` has the trailing `**` greedily
+  //       consumed into the match BEFORE the bold-markdown transform
+  //       below ever runs, producing a broken link with literal
+  //       asterisks baked into the href/text instead of a clean link
+  //       wrapped in <strong>. A single trailing `*` (not a `**` pair)
+  //       is left alone since that's plausibly part of the URL itself.
+  s = s.replace(
+    /(https?:\/\/(?:(?!&(?:quot|lt|gt|#39);|\*\*)[\w\-._~:?#\[\]@!$&'()*+,;=%/])+)(?![^<]*>)/g,
+    '<a href="$1" target="_blank" rel="noopener">$1</a>'
+  );
 
   // Normalize CRLF and collapse 3+ blank lines so we don't end up with a
   // wall of <br/> separators between sections.
@@ -185,7 +230,29 @@ function renderMessageHTML(content: string): string {
   s = s.replace(/(<\/div>)(<br\/>)+/g, '$1');
   // Collapse `<br/><br/>` runs of 3+ to 2 (one visible blank line max).
   s = s.replace(/(<br\/>){3,}/g, '<br/><br/>');
-  return s;
+
+  // SECURITY (defense in depth): sanitize the assembled HTML before it
+  // is ever handed to `dangerouslySetInnerHTML`. The escape pass above
+  // should already prevent any attacker-controlled tag from existing in
+  // `s`, but this final pass only allows the exact tags/attributes this
+  // function itself generates, so a bug in any transform above (e.g. a
+  // future edit that forgets to escape a new code path) can't reopen
+  // the same injection.
+  //
+  // ADD_URI_SAFE_ATTR is required here: DOMPurify's ALLOWED_URI_REGEXP
+  // is applied to every attribute value that looks URI-like, not just
+  // `href` -- without this, `target="_blank"` and `rel="noopener"`
+  // would also be checked against the http(s)-only regex and dropped
+  // (and "_blank"/"noopener" obviously aren't http(s) URLs), silently
+  // breaking every generated link's target/rel and leaving it to
+  // navigate away from the app in the same tab instead of opening in a
+  // new one.
+  return DOMPurify.sanitize(s, {
+    ALLOWED_TAGS: ['a', 'div', 'span', 'strong', 'em', 'code', 'br'],
+    ALLOWED_ATTR: ['href', 'target', 'rel', 'style'],
+    ALLOWED_URI_REGEXP: /^https?:\/\//i,
+    ADD_URI_SAFE_ATTR: ['target', 'rel'],
+  });
 }
 
 interface ChatProps {

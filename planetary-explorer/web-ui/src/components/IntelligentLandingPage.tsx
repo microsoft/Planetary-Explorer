@@ -4,8 +4,17 @@
 import React, { useState } from 'react';
 import { useMutation } from '@tanstack/react-query';
 import { apiService } from '../services/api';
+import { safeRedirect } from '../services/safeRedirect';
 import STACInfoButton from './STACInfoButton';
 
+// NOTE: this component is not currently reachable -- it is not imported
+// or rendered anywhere in the app, and `apiService.routeQuery` (called
+// below) does not exist on the current `apiService` (see
+// src/services/api.ts). The `window.location.href` hardening below is
+// therefore not closing a currently-exploitable path; it's defensive
+// hardening so this file doesn't become a live open-redirect the moment
+// someone reconnects it and/or adds a `routeQuery` implementation,
+// without having to remember to add the validation at that point.
 interface IntelligentLandingPageProps {
   onRouteResult?: (result: any) => void;
 }
@@ -35,16 +44,23 @@ const IntelligentLandingPage: React.FC<IntelligentLandingPageProps> = ({ onRoute
         onRouteResult(result);
       }
       
-      // Auto-redirect after showing the result for a moment
+      // Auto-redirect after showing the result for a moment. The
+      // redirect target comes from an API response field, so it must be
+      // validated before navigation -- an unvalidated cross-origin or
+      // javascript:/data: value here would be an open redirect. Falls
+      // back to the general copilot route (same one used in onError
+      // below) if the target isn't a safe, same-origin destination.
       setTimeout(() => {
-        window.location.href = result.redirect_url;
+        if (!safeRedirect(result?.redirect_url)) {
+          safeRedirect(`/geocopilot?source=planetary_computer&query=${encodeURIComponent(query)}`);
+        }
       }, 2000);
     },
     onError: (error) => {
       console.error('Routing mutation onError called with error:', error);
       // Fallback: redirect to general copilot
       setTimeout(() => {
-        window.location.href = `/geocopilot?source=planetary_computer&query=${encodeURIComponent(query)}`;
+        safeRedirect(`/geocopilot?source=planetary_computer&query=${encodeURIComponent(query)}`);
       }, 1000);
     }
   });
