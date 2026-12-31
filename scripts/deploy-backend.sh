@@ -21,6 +21,17 @@
 #   USE_MANAGED_IDENTITY       (optional) default "true". MI is the canonical
 #                              auth path -- key fetch is skipped when on.
 #   DEFAULT_STAC_MODE          (optional) default "public"
+#   CORS_ORIGINS               (optional) explicit comma-separated list of
+#                              trusted frontend origins. When unset, this
+#                              script auto-discovers the frontend App
+#                              Service's default + custom-domain hostnames
+#                              (see resolve_frontend_url) and uses those;
+#                              falls back to "*" (non-credentialed CORS)
+#                              only if no frontend App Service is found at
+#                              all. Set this explicitly when the frontend
+#                              lives in a different resource group/
+#                              subscription than RESOURCE_GROUP, since
+#                              auto-discovery only looks in RESOURCE_GROUP.
 #
 # Outputs (appended to $GITHUB_OUTPUT when running in Actions):
 #   container_app_name
@@ -236,6 +247,48 @@ compute_openai_key_pair() {
   fi
 }
 
+# Resolve the deployed frontend App Service's URL(s) so they can be set as
+# the trusted CORS_ORIGINS value, instead of leaving the backend on its "*"
+# fallback. Sets FRONTEND_URL to a comma-separated list (may be empty if no
+# web app exists yet, e.g. on a first-ever deploy before deploy-frontend has
+# run). Includes BOTH the default `*.azurewebsites.net` hostname AND any
+# custom domains bound to the app (`az webapp config hostname list`) --
+# relying on defaultHostName alone would silently stop matching once an
+# operator points a custom domain (e.g. app.example.com) at the frontend,
+# since the browser's Origin header would then be the custom domain, not
+# the azurewebsites.net one.
+#
+# CORS_ORIGINS set explicitly by the caller (e.g. a repo/environment
+# variable wired into the "Build and Deploy Backend" workflow step) always
+# takes precedence over this auto-discovery -- see the CORS_ORIGINS
+# handling in update_container_app/create_container_app below.
+resolve_frontend_url() {
+  FRONTEND_URL=""
+  local wa_name
+  wa_name=$(az webapp list --resource-group "$RESOURCE_GROUP" --query "[0].name" -o tsv 2>/dev/null || echo "")
+  if [ -n "$wa_name" ]; then
+    local wa_host
+    wa_host=$(az webapp show --name "$wa_name" --resource-group "$RESOURCE_GROUP" --query "defaultHostName" -o tsv 2>/dev/null || echo "")
+    local custom_hosts
+    custom_hosts=$(az webapp config hostname list --webapp-name "$wa_name" --resource-group "$RESOURCE_GROUP" --query "[?hostNameType=='Verified'].name" -o tsv 2>/dev/null || echo "")
+
+    local origins=()
+    [ -n "$wa_host" ] && origins+=("https://${wa_host}")
+    if [ -n "$custom_hosts" ]; then
+      while IFS= read -r host; do
+        [ -n "$host" ] && [ "$host" != "$wa_host" ] && origins+=("https://${host}")
+      done <<< "$custom_hosts"
+    fi
+    if [ "${#origins[@]}" -gt 0 ]; then
+      FRONTEND_URL=$(IFS=,; echo "${origins[*]}")
+      echo "  Frontend origin(s) (for CORS_ORIGINS): $FRONTEND_URL"
+    fi
+  fi
+  if [ -z "$FRONTEND_URL" ]; then
+    echo "  WARNING: No frontend App Service found in $RESOURCE_GROUP -- CORS_ORIGINS will fall back to '*' (non-credentialed) unless CORS_ORIGINS is set explicitly"
+  fi
+}
+
 # ------------------------------------------------------------------------------
 # Update path -- existing Container App
 # ------------------------------------------------------------------------------
@@ -246,6 +299,7 @@ update_container_app() {
   resolve_openai
   resolve_maps
   resolve_geocatalog
+  resolve_frontend_url
   configure_maps_secret "$CA_NAME"
 
   CA_FQDN=$(az containerapp show --name "$CA_NAME" --resource-group "$RESOURCE_GROUP" --query "properties.configuration.ingress.fqdn" -o tsv 2>/dev/null || echo "")
@@ -264,7 +318,7 @@ update_container_app() {
       "MPC_PRO_STAC_URL=${MPC_PRO_STAC_URL}" \
       "DEFAULT_STAC_MODE=${DEFAULT_STAC_MODE}" \
       "API_PUBLIC_BASE_URL=${API_PUBLIC_BASE_URL}" \
-      "CORS_ORIGINS=*" \
+      "CORS_ORIGINS=${CORS_ORIGINS:-${FRONTEND_URL:-*}}" \
       "AZURE_OPENAI_ENDPOINT=${AZURE_OPENAI_ENDPOINT}" \
       "${OPENAI_KEY_ENV_PAIR}" \
       "AZURE_OPENAI_DEPLOYMENT_NAME=${AZURE_OPENAI_DEPLOYMENT_NAME}" \
@@ -298,6 +352,7 @@ create_container_app() {
   resolve_openai
   resolve_maps
   resolve_geocatalog
+  resolve_frontend_url
   compute_openai_key_pair
 
   echo "Creating Container App with placeholder image..."
@@ -318,7 +373,7 @@ create_container_app() {
       "STAC_API_URL=https://planetarycomputer.microsoft.com/api/stac/v1" \
       "MPC_PRO_STAC_URL=${MPC_PRO_STAC_URL}" \
       "DEFAULT_STAC_MODE=${DEFAULT_STAC_MODE}" \
-      "CORS_ORIGINS=*" \
+      "CORS_ORIGINS=${CORS_ORIGINS:-${FRONTEND_URL:-*}}" \
       "AZURE_OPENAI_ENDPOINT=${AZURE_OPENAI_ENDPOINT}" \
       "${OPENAI_KEY_ENV_PAIR}" \
       "AZURE_OPENAI_DEPLOYMENT_NAME=${AZURE_OPENAI_DEPLOYMENT_NAME}" \
